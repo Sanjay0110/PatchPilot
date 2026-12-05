@@ -1,430 +1,231 @@
 # PatchPilot
 
-PatchPilot is a multi-agent software-engineering pipeline. You give it a GitHub repository and a
-request in plain language ("review the changes on this branch", "add a rate limit to login").
-An orchestrator decides which stages the request needs, then hands the work from one
-specialised agent to the next over the [A2A (Agent2Agent) protocol](https://a2a-protocol.org).
+**PatchPilot turns a plain-language request into a reviewed pull request.** You point it at a
+GitHub repository and say what you want, for example *"add input validation to the login
+handler"* or *"review the changes on this branch"*. A team of five AI agents then plans the
+change, writes it, reviews it, checks it for security problems and opens a pull request.
 
-Five agents cover the lifecycle of a change:
+- **Five specialised agents**, each a small service, talking over the open
+  [A2A (Agent2Agent) protocol](https://a2a-protocol.org).
+- **Any OpenAI-compatible model:** a hosted provider, or a local server such as Ollama,
+  LM Studio, vLLM or MLX. Small local models (7k-token context) are supported.
+- **Safe by design:** the model drafts; plain code decides what is written and whether a pull
+  request may open. Writing needs your explicit permission.
+- **Reviewed before it ships:** blocking review or security findings go back to development to
+  be fixed, for up to two rounds, before any pull request is opened.
+- **A report for every run** that shows what each stage received, did and produced.
 
-| Stage | Agent | Reads | Writes to GitHub |
-|---|---|---|---|
-| 1 | Analysis & planning | file list, issue, chosen files | nothing |
-| 2 | Development & testing | files named in the plan | work branch, one commit per file |
-| 3 | Code review | diff of the work branch, or chosen files | nothing |
-| 4 | Security | diff of the work branch, or chosen files | nothing |
-| 5 | Integration & release | diff of the work branch | pull request |
-
-Any OpenAI-compatible model works: a hosted provider or a local server (Ollama, LM Studio,
-vLLM, MLX). The model is chosen in `.env` and can be swapped without code changes.
-
-> **Status: early prototype.** Complete `full` runs have gone through all five stages against
-> real GitHub with a small local model (4B parameters): plan, commits on a work branch, code
-> review and security assessment. The security gate then blocked the pull request on the
-> model's findings, as designed. See [Limitations](#limitations) and
-> [Design decisions](#design-decisions).
+> **Status: early prototype.** Tested end to end against real GitHub with a small
+> (4-billion-parameter) local model, including the rework loop. Agents do not yet run tests;
+> see [Limitations](#limitations).
 
 ---
 
 ## Contents
 
-- [How it works](#how-it-works)
-- [Directory structure](#directory-structure)
-- [Requirements](#requirements)
-- [Configuration](#configuration)
-- [Running PatchPilot](#running-patchpilot)
-- [Scopes (modes)](#scopes-modes)
-- [Command-line reference](#command-line-reference)
-- [Output](#output)
-- [Security model](#security-model)
-- [Design decisions](#design-decisions)
-- [Extending PatchPilot](#extending-patchpilot)
-- [Troubleshooting](#troubleshooting)
-- [Limitations](#limitations)
-- [Roadmap](#roadmap)
+1. [Quick start](#quick-start)
+2. [How it works](#how-it-works)
+3. [What you get back](#what-you-get-back)
+4. [Choosing what to run](#choosing-what-to-run)
+5. [Configuration](#configuration)
+6. [Running without Docker](#running-without-docker)
+7. [Command-line reference](#command-line-reference)
+8. [Troubleshooting](#troubleshooting)
+9. [Security](#security)
+10. [Design decisions](#design-decisions)
+11. [Project layout](#project-layout)
+12. [Extending PatchPilot](#extending-patchpilot)
+13. [Limitations](#limitations)
+14. [Roadmap](#roadmap)
 
 ---
 
-## How it works
+## Quick start
 
-```
-                 ┌───────────────────────────── orchestrator (runs once per request) ─────────────────────────────┐
- you ── request ─►  1. choose scope  ──►  2. discover agents  ──►  3. run stages in order  ──►  WorkflowResult JSON │
-                 └───────┬─────────────────────────┬───────────────────────────┬──────────────────────────────────┘
-                         │ 1 LLM call              │ GET agent card            │ A2A message (JSON-RPC, bearer token)
-                         ▼                         ▼                           ▼
-                    LLM provider        ┌──────────────────────────────────────────────────────────┐
-                                        │ planning → development → review → security → release    │  5 long-running
-                                        │   each agent:  fetch from GitHub → LLM → (write back)    │  agent servers
-                                        └──────────────────────────────────────────────────────────┘
-```
+This takes about ten minutes with Docker. The commands work in a terminal on macOS, Linux and
+Windows (PowerShell).
 
-1. **Choose the scope.** One small LLM call classifies the request into a fixed scope, such as
-   `code_review` or `full` (see [Scopes](#scopes-modes)). Each scope is a fixed, ordered list
-   of stages. `--scope` skips this call.
-2. **Discover the agents.** The orchestrator reads the Agent Card of every agent the scope
-   needs. If any of them is down, the run stops before any tokens are spent.
-3. **Run the stages in order.** Each agent receives a small `StageInput` message: the request,
-   the repository, the work branch, an optional issue number, and **only the report of the
-   stage just before it**. The first failing stage stops the run.
-4. **Rework when the gates fail** (`full` scope). After code review and security, the gates are
-   checked in code. If something blocks, every open finding goes back to development, most
-   severe first, and review and security check again, for at most 2 rounds (see
-   [Rework loop](#rework-loop)).
-5. **Write the run report.** Every run, including one that fails, leaves a report in `runs/`
-   (see [Run report](#run-report)).
+### 1. Check what you need
 
-### Inside one agent
-
-Agents do not use model tool-calling. Each agent's own Python code works in three phases
-around the LLM:
-
-1. **Fetch:** call the GitHub API and collect what the model needs (a diff, or files the
-   model picked from the file list).
-2. **Think:** send that material to the LLM as data. The reply must match the agent's
-   Pydantic schema and is validated.
-3. **Apply** (development and release only): write the result back to GitHub as commits
-   or a pull request.
-
-The LLM never sees the GitHub token and never makes network calls itself.
-
-### Failure handling
-
-| Failure | Handling |
+| You need | Why |
 |---|---|
-| LLM timeout, network error, HTTP 408/409/429/5xx, reply that is not valid JSON or does not match the schema | Retried up to **3 times** (4 calls in total), waiting 2s, 4s, then 8s |
-| LLM key refused (401/403), wrong URL or model name | Fails at once with a clear message |
-| GitHub read could not connect (for example a failed DNS lookup) | Retried **twice**, waiting 1s, then 3s. Writes are never retried, so nothing is created twice. |
-| Agent unreachable, timed out, or returned output in the wrong shape | The stage fails and the run stops |
-| Agent reports `FAILED` or `BLOCKED` | The stage fails and the run stops. Its report is kept in the output. |
-| Code review or security report contains a critical or high finding, or the review decision is `BLOCKED` | In the `full` scope, the findings go back to development for up to 2 rework rounds. If a blocking finding is still open after that, the release stage refuses to open a pull request and reports `BLOCKED`; the run completes with outcome `blocked` and lists the findings as pending. |
-| Only medium or low findings remain | The pull request is opened, with those findings listed in its description, and the run is marked `needs_attention`. |
-| A prompt would not fit the model's context (`LLM_CONTEXT_TOKENS`) | Review and security split the material into parts, review every part and merge the reports. Planning and development fail at once with a clear message. Nothing is ever cut from what is reviewed. The release stage, which only writes the pull request text, describes a diff that does not fit from its changed files and line counts. |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/), or Docker with Compose v2 | Runs the five agents and the orchestrator |
+| An OpenAI-compatible model endpoint | Does the thinking. A hosted API key, or a local model server |
+| A GitHub token *(only for changes)* | Reading a public repository needs no token. Writing commits and opening pull requests does: see [Create a GitHub token](#create-a-github-token) |
 
-Retries happen only around single LLM calls and GitHub reads. The orchestrator asks each agent
-once, so retries never multiply.
-
----
-
-## Directory structure
-
-```
-PatchPilot/
-├── agents/                              one package per agent; each runs as its own server
-│   ├── analysis_planning_agent/         port 9101
-│   │   ├── __main__.py                  Agent Card (identity) + start the server
-│   │   ├── logic.py                     run(): fetch → LLM → result
-│   │   └── prompts.py                   the agent's system prompt
-│   ├── development_testing_agent/       port 9102  (same four files)
-│   ├── code_review_agent/               port 9103
-│   ├── security_agent/                  port 9104
-│   └── integration_release_agent/       port 9105
-├── orchestrator/                        the coordinator; runs once per request, then exits
-│   ├── __main__.py                      command-line entry
-│   ├── scope.py                         scopes, their stage lists, and the scope LLM call
-│   ├── workflows.py                     agent registry, discovery, stage runner, run_pipeline()
-│   ├── outcome.py                       what a finished run means: outcome and pending items
-│   ├── client.py                        A2A client: fetch a card, ask an agent, validate the reply
-│   └── report.py                        builds the run report and writes report.json / report.md
-├── common/                              shared library; never runs on its own
-│   ├── a2a_server.py                    Agent Card, executor, bearer-token check, web app, server
-│   ├── llm.py                           the only code that calls the LLM (OpenAI-style API + retries)
-│   ├── github.py                        the only code that calls GitHub (read, branch, commit, PR)
-│   ├── stage.py                         steps agents share: pick and read files, review in parts
-│   ├── gates.py                         the gates over review and security reports, decided in code
-│   ├── trace.py                         records the steps of one run for the run report
-│   └── config.py                        required settings, trusted plain-http hosts
-├── schemas/                             the contract: Pydantic models exchanged between processes
-│   ├── common.py                        StageInput, AgentStatus, Severity, Finding, ...
-│   ├── analysis_planning.py             ImplementationPlan
-│   ├── development_testing.py           DevelopmentDraft (from the LLM), DevelopmentResult
-│   ├── code_review.py                   CodeReviewReport
-│   ├── security.py                      SecurityAssessment
-│   ├── integration_release.py           ReleaseDraft (from the LLM), IntegrationReleaseReport
-│   └── run_report.py                    RunReport: one run, stage by stage
-├── runs/                                run reports (created on first run; not committed)
-├── Dockerfile                           one image for all six services
-├── docker-compose.yml                   five agent containers + the orchestrator on a private network
-├── .dockerignore                        keeps .env and .venv out of the image
-├── .env.example                         template for .env
-├── pyproject.toml                       dependencies
-└── uv.lock                              exact dependency versions
-```
-
-### How an agent is built
-
-Every agent is the same four steps, all in [common/a2a_server.py](common/a2a_server.py):
-
-| Step | Code | What it does |
-|---|---|---|
-| Identity | `make_card()` | Builds the Agent Card served at `/.well-known/agent-card.json` |
-| Adapter | `LogicExecutor.execute()` | Called by the A2A SDK for each message: creates the task, runs `logic.run()`, returns the result as an artifact |
-| Web app | `build_app()` | Two routes (card, JSON-RPC messages) plus the bearer-token check |
-| Server | `serve()` | Starts uvicorn and blocks |
-
-An agent's `__main__.py` supplies the card and port. Its `logic.py` supplies the `run()`
-function the executor calls.
-
----
-
-## Requirements
-
-- **Python 3.11 or later**, and [uv](https://docs.astral.sh/uv/), for running locally
-- **Docker** with Compose v2, for running in containers
-- An **OpenAI-compatible LLM endpoint** (`/v1/chat/completions`)
-- Optional: a **GitHub fine-grained token**, needed for private repositories and for any
-  scope that writes
-
----
-
-## Configuration
-
-Copy the template and fill it in. `.env` is ignored by git and Docker; never commit it.
+### 2. Get the code and create your settings file
 
 ```bash
+git clone https://github.com/Sanjay0110/PatchPilot.git
+cd PatchPilot
 cp .env.example .env
 ```
 
-### Required
+### 3. Fill in four settings
 
-| Variable | Purpose |
-|---|---|
-| `LLM_BASE_URL` | The provider's base URL, ending at `/v1`, for example `https://api.openai.com/v1` or `http://localhost:11434/v1`. Do not include `/chat/completions`. |
-| `LLM_API_KEY` | The provider's key. Use any non-empty value for a local server that needs none. |
-| `LLM_MODEL` | The model name exactly as the provider reports it at `/v1/models`. |
-| `A2A_SERVICE_TOKEN` | Shared secret the orchestrator sends to every agent. Agents refuse to start without it. |
+Open `.env` and set these four values. Everything else can stay as it is for now.
 
-Generate the service token with:
+```dotenv
+LLM_BASE_URL=https://api.openai.com/v1      # your provider's URL, ending at /v1
+LLM_API_KEY=your-api-key                    # its key (any text for a local server)
+LLM_MODEL=your-model-name                   # the model name, exactly as the provider spells it
+A2A_SERVICE_TOKEN=paste-a-random-secret     # a shared secret between the services
+```
+
+Create the random secret with:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-### Optional
+(On Windows, use `python` instead of `python3`.) Using a model on your own machine or network?
+See [Using a local model](#using-a-local-model).
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `GITHUB_TOKEN` | empty | Fine-grained token with *Contents* and *Pull requests* read/write on the target repositories. Without it, only public repositories can be read and nothing can be written. |
-| `GITHUB_BRANCH_PREFIX` | `patchpilot/` | Agents may write only to branches with this prefix. |
-| `GITHUB_API_URL` | `https://api.github.com` | GitHub API base URL. |
-| `TRUSTED_HTTP_HOSTS` | empty | Comma-separated hosts that may be reached over plain `http`, for example a model server on your LAN. Everything else must be `https`, except `localhost`. |
-| `LLM_MAX_TOKENS` | not sent | Maximum reply length. Set it for servers that cut replies short by default (many local servers stop at 512 tokens). |
-| `LLM_TIMEOUT_S` | `120` | Seconds allowed for one LLM call. Raise it for slow local models. |
-| `LLM_JSON_MODE` | `none` | `json_object` asks the provider to force JSON output. Leave it unset for providers that reject it. |
-| `LLM_CONTEXT_TOKENS` | not set | The model's context window. When set, every prompt is checked before it is sent and must leave `LLM_REPLY_TOKENS` free. Set it for small local models. |
-| `LLM_REPLY_TOKENS` | `2000` | Room kept free for the model's reply. |
-| `LLM_CHARS_PER_TOKEN` | `3.5` | Characters per token, used to estimate prompt size. A run report shows the real ratio: `prompt_chars` divided by `prompt_tokens`. |
-| `MAX_PROMPT_CHARS` | `120000` | A hard cap on any prompt, also when no context window is set. |
-| `REWORK_MAX_ROUNDS` | `2` | Most rework rounds in the `full` scope when review or security block. `0` turns the loop off. `--max-rework` overrides it for one run. |
-| `RUN_REPORT_DETAIL` | `summary` | `full` also stores every prompt and model reply in the run report. They contain repository content, so keep it off for private repositories. |
-| `PATCHPILOT_RUNS_DIR` | `runs` | Where run reports are written when running without Docker. |
-
-Example for a local model on another machine:
-
-```dotenv
-LLM_BASE_URL=http://192.168.1.50:8080/v1
-LLM_API_KEY=not-needed
-LLM_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit
-LLM_MAX_TOKENS=4000
-LLM_TIMEOUT_S=300
-TRUSTED_HTTP_HOSTS=192.168.1.50
-A2A_SERVICE_TOKEN=<generated value>
-GITHUB_TOKEN=
-```
-
-Agents read their settings only at startup. Restart them after editing `.env`.
-
----
-
-## Running PatchPilot
-
-The five agents are long-running servers. The orchestrator is a command-line program that runs
-once per request and exits. Start the agents first, then run the orchestrator as often as you
-like.
-
-### Option A: Docker Compose (recommended)
+### 4. Start the agents
 
 ```bash
 docker compose up -d --build
+docker compose ps
 ```
 
-This builds one image and starts the five agents. Then send a request:
+`docker compose ps` should list five services as running: `analysis-planning`,
+`development-testing`, `code-review`, `security` and `integration-release`.
+
+### 5. Run your first request
+
+This one only reads, so it needs no GitHub token. Replace the repository with any public one:
 
 ```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --branch BRANCH --scope code_review "Review the changes on this branch"
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope plan "Plan adding input validation to the main entry point"
 ```
 
-Everyday commands:
+When it finishes, PatchPilot prints a JSON summary, and a readable report appears in the
+`runs/` folder. Open the newest `runs/<date>-<run id>/report.md` to see what every stage did.
 
-| Command | Purpose |
-|---|---|
-| `docker compose ps` | See which agents are running |
-| `docker compose logs -f code-review` | Follow one agent's log |
-| `docker compose up -d --build` | Rebuild and restart after a code or `.env` change |
-| `docker compose down` | Stop and remove the containers |
-
-How the containers are set up:
-
-- Containers reach each other by service name (`http://security:9104`) on a private network.
-  No agent port is published to your machine.
-- The orchestrator is in the `run` profile, so `up` does not start it.
-- The orchestrator container gets an empty `GITHUB_TOKEN`, because it never calls GitHub.
-- Containers run as a non-root user, with a read-only filesystem, all capabilities dropped and
-  `no-new-privileges`.
-- A model running on your own machine is reachable from containers as
-  `http://host.docker.internal:PORT/v1`.
-
-### Option B: Local processes with uv
+**Ready to make a change?** Add a GitHub token to `.env`, restart the agents with
+`docker compose up -d --build`, and run the full pipeline:
 
 ```bash
-uv sync
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope full --allow-write "Add input validation and clear error messages to the login handler"
 ```
 
-Start each agent in its own terminal:
-
-```bash
-uv run --env-file .env python -m agents.analysis_planning_agent
-```
-
-```bash
-uv run --env-file .env python -m agents.development_testing_agent
-```
-
-```bash
-uv run --env-file .env python -m agents.code_review_agent
-```
-
-```bash
-uv run --env-file .env python -m agents.security_agent
-```
-
-```bash
-uv run --env-file .env python -m agents.integration_release_agent
-```
-
-You only need the agents your scope uses. For example, `code_review` needs only the code
-review agent. Then, from another terminal:
-
-```bash
-uv run --env-file .env python -m orchestrator --repo https://github.com/OWNER/REPO --branch BRANCH --scope code_review "Review the changes on this branch"
-```
-
-Locally, the orchestrator finds agents at `http://127.0.0.1:9101` to `9105`. Override this
-with `ANALYSIS_PLANNING_AGENT_URL`, `DEVELOPMENT_TESTING_AGENT_URL`, `CODE_REVIEW_AGENT_URL`,
-`SECURITY_AGENT_URL` and `INTEGRATION_RELEASE_AGENT_URL`.
-
-To check that an agent is up, read its card (no token needed):
-
-```bash
-curl http://127.0.0.1:9103/.well-known/agent-card.json
-```
+PatchPilot creates a work branch named `patchpilot/<run id>`, commits the change there, reviews
+it, and opens a pull request if nothing blocks it. It never writes to your default branch.
 
 ---
 
-## Scopes (modes)
+## How it works
 
-A scope is a fixed, ordered list of stages. Without `--scope`, one LLM call picks the smallest
-scope that fits the request. A request that fits none is rejected as `unsupported`.
+### The five agents
 
-| Scope | Stages | Writes to GitHub | Needs `--allow-write` |
+| # | Agent | What it does | Writes to GitHub |
 |---|---|---|---|
-| `plan` | planning | no | no |
-| `plan_develop` | planning → development | commits to a work branch | **yes** |
-| `code_review` | code review | no | no |
-| `security` | security | no | no |
-| `review_and_security` | code review → security | no | no |
-| `full` | planning → development → code review → security → release | commits and a pull request | **yes** |
+| 1 | **Analysis & planning** | Reads the repository (and the issue, if given) and writes an implementation plan | nothing |
+| 2 | **Development** | Writes the code the plan describes, as complete files | commits on the work branch |
+| 3 | **Code review** | Reviews the changes for bugs and quality problems | nothing |
+| 4 | **Security** | Checks the changes for security problems | nothing |
+| 5 | **Integration & release** | Checks the gates and opens the pull request | the pull request |
 
-### What the reviewing agents look at
+A sixth program, the **orchestrator**, runs once per request. It decides which agents the
+request needs and passes the work from one to the next.
 
-- **`--branch` has changes compared with the default branch:** the diff of those changes.
-- **No `--branch`, or the branch is the default branch:** the agent lists the repository's
-  files, one LLM call picks up to 12 that matter for your request, and those files are reviewed.
-  Name files in the request ("review only `src/auth.py`") to steer the choice.
+### A run, step by step
 
-### Examples
-
-Plan a change, read-only:
-
-```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope plan "Plan adding rate limiting to the login endpoint"
+```
+ your request
+      │
+      ▼
+ orchestrator ── 1. pick a scope (which stages are needed)
+      │          2. check that those agents are running
+      ▼
+ planning ─► development ─► code review ─► security ─► gates pass? ─► release ─► pull request
+                  ▲                                         │
+                  └──────── fix the findings ◄──────────────┘ blocking findings
+                            (at most 2 rounds)                and rounds left
+      │
+      ▼
+ run report: runs/<date>-<run id>/report.md
 ```
 
-Plan from an issue:
+1. **Pick a scope.** One short model call matches your request to a fixed scope, such as
+   `plan`, `code_review` or `full` (see [Choosing what to run](#choosing-what-to-run)).
+   `--scope` skips this.
+2. **Check the agents.** If an agent the scope needs is down, the run stops before any model
+   tokens are spent.
+3. **Run the stages in order.** Each stage gets your request, the repository, the work branch
+   and the report of the stage before it.
+4. **Check the gates.** After code review and security, plain code checks their findings. A
+   critical or high finding blocks the pull request.
+5. **Rework if needed.** Blocking findings go back to development to be fixed, and review and
+   security check again, for at most two rounds (see [The rework loop](#the-rework-loop)).
+6. **Release.** If nothing blocks, the pull request opens. Findings that did not block are
+   listed in its description.
+7. **Report.** Every run, even one that fails, writes a report.
 
-```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --issue 42 --scope plan "Plan a fix for this issue"
-```
+### Inside an agent: fetch, think, apply
 
-Security assessment of a branch:
+The model never calls tools and never sees your GitHub token. Each agent's own code does the
+work around one model call:
 
-```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --branch feature/login --scope security "Assess the changes on this branch for security issues"
-```
+1. **Fetch:** read what the model needs from GitHub: a diff, or files picked for the request.
+2. **Think:** send that material to the model as data. The reply must match a fixed schema and
+   is checked; an invalid reply is retried.
+3. **Apply** (development and release only): write the result to GitHub as commits or a pull
+   request.
 
-Review and security together:
+### The rework loop
 
-```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --branch feature/login --scope review_and_security "Review and security-check this branch"
-```
+In the `full` scope, a blocking finding does not end the run straight away.
 
-Full pipeline, ending in a pull request (needs `GITHUB_TOKEN`):
+1. **Development fixes.** It receives *every* open finding from review and security, most severe
+   first: critical, high, then medium and low. Critical and high ones must be fixed. It works on
+   the files in the work branch, so its earlier changes are kept.
+2. **Review and security re-check.** Each gets its earlier findings back and marks every one
+   *resolved* or *still open*. New problems are listed separately.
+3. **The gates are checked again.** An earlier blocking finding that is still open keeps
+   blocking. A new finding blocks only if it is critical, so the rounds settle instead of chasing
+   fresh findings forever.
+4. **After at most two rounds** (`REWORK_MAX_ROUNDS` or `--max-rework`):
+   - nothing blocks: the pull request opens, and its description lists the open findings and the
+     ones fixed during rework;
+   - something still blocks: no pull request, and the blocking findings are listed for you.
 
-```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope full --allow-write "Add a rate limit to the login endpoint"
-```
-
-Let the LLM choose the scope:
-
-```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO "Is there anything insecure in how passwords are stored?"
-```
-
-For writing scopes without `--branch`, the orchestrator creates a fresh work branch named
-`<GITHUB_BRANCH_PREFIX><random>`, for example `patchpilot/3f9a1c2e`.
+A round starts only when something blocks. Medium and low findings alone never hold up a pull
+request; they are listed on it. Each round adds three model-heavy stages (about 6–7 minutes on a
+small local model).
 
 ---
 
-## Command-line reference
+## What you get back
 
-```
-python -m orchestrator --repo REPO [--scope SCOPE] [--branch BRANCH] [--issue N] [--allow-write] REQUEST...
-```
+### The outcome and exit code
 
-| Argument | Required | Description |
+Every run ends with a **status** (did the pipeline run?) and, when it completed, an **outcome**
+(what does the result mean?):
+
+| Outcome | Meaning | Exit code |
 |---|---|---|
-| `REQUEST` | yes | What you want done, in plain language |
-| `--repo` | yes | `https://github.com/owner/repo` (`.git` and a trailing slash are fine) or `owner/repo`. Other hosts are refused. |
-| `--scope` | no | One of `full`, `plan`, `plan_develop`, `code_review`, `security`, `review_and_security`. Skips the scope LLM call. |
-| `--branch` | no | The branch to review, or the work branch to write to. Writing scopes require the branch prefix. |
-| `--issue` | no | An issue number. The planning agent reads it. |
-| `--allow-write` | no | Allows scopes that change the repository. Writing is never decided by the LLM alone. |
-| `--max-rework` | no | Most rework rounds for this run (default `REWORK_MAX_ROUNDS`, or 2). `0` turns the loop off. |
+| `ready` | Done, nothing left to do. For `full`: the pull request is open and every gate passed. | `0` |
+| `needs_attention` | Done, but `pending` lists findings or open items a person should look at. For `full`, the pull request is open with them listed. | `2` |
+| `blocked` | A gate stopped the run on purpose, for example a critical finding still open after rework. No pull request. | `2` |
+| `no_changes` | The work branch has no changes, so there was nothing to release. | `2` |
+| *(status `failed`)* | Something broke: a stage failed, an agent was down, or a setting is missing. | `1` |
 
-| Exit code | Meaning |
-|---|---|
-| `0` | Ready: every stage completed and nothing is pending (for `full`, the pull request is open and every gate passed). |
-| `2` | Finished, but blocked by a gate, without changes, or with items a person should look at (see `outcome` and `pending`). A review-only or security-only run that finds issues also exits `2`. |
-| `1` | A stage failed, the input was invalid, a setting is missing, or an agent is down. |
+Check the exit code with `echo $?` (macOS, Linux) or `echo $LASTEXITCODE` (PowerShell).
 
----
-
-## Output
-
-The orchestrator prints one JSON object:
+### The printed summary
 
 ```json
 {
   "status": "completed",
   "outcome": "needs_attention",
-  "pending": ["[code_review] high: Missing input validation (src/login.py:42)"],
+  "pending": ["[code_review] medium: Missing input validation (src/login.py:42)"],
   "run_id": "3f9a1c2e",
-  "scope": "code_review",
+  "scope": "full",
   "repo": "owner/repo",
-  "branch": "feature/login",
-  "results": {
-    "code_review": { "status": "COMPLETED", "decision": "CHANGES_REQUESTED", "findings": [ ... ] }
-  },
+  "branch": "patchpilot/3f9a1c2e",
+  "rework_rounds": 1,
+  "results": { "code_review": { "decision": "APPROVED_WITH_COMMENTS", "findings": [ ... ] } },
   "failed_stage": null,
   "blocked_stage": null,
   "error": null,
@@ -432,98 +233,311 @@ The orchestrator prints one JSON object:
 }
 ```
 
-`status` says whether the pipeline ran: `completed`, or `failed` when a stage broke (with
-`failed_stage` and `error`). When it completed, `outcome` says what the result means:
-
-| Outcome | Meaning |
+| Field | What it tells you |
 |---|---|
-| `ready` | Nothing is left to do: for `full`, the pull request is open and every gate passed. |
-| `needs_attention` | Finished, and `pending` lists findings, a review that asked for changes, or open items. |
-| `blocked` | A gate (or an agent) stopped the run on purpose; `blocked_stage` names where. No pull request. |
-| `no_changes` | The work branch has no changes, so there was nothing to release. |
+| `pending` | What a person should look at or do, blocking items first |
+| `results` | Each stage's full report (schemas in [schemas/](schemas/)) |
+| `rework_rounds` | How many times findings were sent back to development |
+| `failed_stage`, `blocked_stage`, `error` | Where and why a run stopped |
+| `report` | The folder with the full run report |
 
-`results` holds each stage's report, in its own schema from [schemas/](schemas/). Reports from
-the stages that ran, including one that failed or was blocked, are kept.
+### The run report
 
-**Gates.** After code review and security, the orchestrator checks their findings in code
-([common/gates.py](common/gates.py)). A critical or high finding from either, or a review
-decision of `BLOCKED`, blocks the pull request. Findings that do not block (medium, low, and in a
-re-check new high ones) are listed in the pull request description and in `pending`, and the run
-is marked `needs_attention`.
+Every run writes `runs/<date>-<run id>/`, even when it fails or is refused before it starts.
 
-### Rework loop
+- **`report.md`**, to read. At the top: the outcome, what is pending, and the gates. Then a table
+  of stages (with rework rounds marked) and, for each stage, what it received, the steps it took
+  and the report it produced.
+- **`report.json`**, the same in full, for tools.
 
-In the `full` scope, a failed gate does not end the run straight away:
+The steps include every GitHub call, every model call (duration, prompt size, tokens, retries)
+and which files were read. The run id also appears on every log line and in the work branch
+name, so a branch, its logs and its report are easy to match. Reports hold no file contents or
+prompts unless you set `RUN_REPORT_DETAIL=full`.
 
-```
-plan → develop → review → security ─ gates pass ──────────────► release (pull request)
-                    ▲                    │ blocking findings, rounds left
-                    └── develop (fix) ◄──┘ every open finding, most severe first
-                         rounds used up, still blocking → no pull request (outcome blocked)
-```
+### The pull request
 
-1. **Development fixes.** It receives every open finding from review and security, blocking ones
-   first (critical, then high), then medium and low. Blocking ones must be fixed. It reads the
-   files from the work branch, so its earlier changes are kept, and commits the fixes there.
-2. **Review and security re-check.** Each receives its own earlier open findings and reports each
-   one `resolved` or `still_open`; only new problems are listed as findings. A finding that is
-   not mentioned stays open.
-3. **The gates are checked again.** Earlier blocking findings still open keep blocking. A new
-   finding blocks only if it is critical, so rounds converge instead of chasing fresh findings.
-4. **After at most 2 rounds** (`REWORK_MAX_ROUNDS`, `--max-rework`): if nothing blocks, the pull
-   request opens and its description lists the open findings and the ones fixed during rework.
-   Otherwise no pull request is opened, and the blocking findings are listed as pending.
+The release stage writes the title and description. Below the description, code adds:
 
-Only quality problems start a rework round. A network error, a timeout or an agent that is down
-fails the stage instead. Each round adds three LLM-heavy stages, about 6–7 minutes on a small
-local model.
-
-| Stage | Report | Key verdict |
-|---|---|---|
-| Planning | `ImplementationPlan` | the plan's steps, relevant files and risks |
-| Development | `DevelopmentResult` | files created or modified, branch, head commit |
-| Code review | `CodeReviewReport` | `APPROVED`, `APPROVED_WITH_COMMENTS`, `CHANGES_REQUESTED` or `BLOCKED` |
-| Security | `SecurityAssessment` | `overall_risk` and findings by severity |
-| Release | `IntegrationReleaseReport` | `READY`, `READY_WITH_WARNINGS`, `NOT_READY` or `BLOCKED`, plus the pull request link |
-
-### Run report
-
-Every run writes a folder `runs/<started>-<run id>/`, also when it fails or is refused before it
-starts. With Docker Compose it appears in the project's `runs/` folder.
-
-- **`report.md`** to read: a summary, a table of stages with status, duration, which earlier
-  report each stage received and its key outcome (findings by severity, readiness, pull request),
-  then each stage's input, error, steps and report.
-- **`report.json`**: the same as a `RunReport` ([schemas/run_report.py](schemas/run_report.py)).
-
-The steps are recorded by the agents as they work: every GitHub call (with status, retries and
-timing), every LLM call (purpose, attempt, duration, prompt size, tokens used), and which files
-were picked and read. The run id is on every log line of every agent, and the work branch is
-named after it (`patchpilot/<run id>`), so a branch, its logs and its report are easy to match.
-
-By default the report holds no file contents or prompts. Set `RUN_REPORT_DETAIL=full` to include
-prompts and model replies when debugging.
+- **Open findings (not blocking):** what reviewers found that did not stop the pull request;
+- **Fixed during review rounds:** what the rework loop fixed.
 
 ---
 
-## Security model
+## Choosing what to run
 
-- **Agent authentication.** Every A2A message carries `A2A_SERVICE_TOKEN` as a bearer token,
-  compared in constant time. Only the Agent Card is public.
-- **Agent addresses** come only from configuration, never from model output. A card that points
-  to a different host is refused, so the token cannot be sent elsewhere.
-- **Transport.** The LLM and the agents must be `https`, except `localhost` and hosts listed in
-  `TRUSTED_HTTP_HOSTS`. The GitHub API must be `https`, except `localhost`. With a plain-http
-  model server, prompts and repository content travel unencrypted on that network.
-- **GitHub token.** It is read from the environment by agent code only. It is never put in a
-  prompt, an A2A message, or the orchestrator's environment.
-- **Write restrictions.** Writes need `--allow-write` and go only to branches with
-  `GITHUB_BRANCH_PREFIX`. Paths are validated, and files are checked before the first commit.
-- **Prompt injection.** Repository content, diffs, issues and earlier reports are passed to the
-  model as data, with an instruction never to follow instructions inside them. Every model reply
-  and every agent report is validated against its schema. Gates such as the security check before
-  release are decided in code, not by the model.
-- **Input limits.** File size, total prompt size, number of files and diff size are all capped.
+A **scope** is a fixed list of stages. Pass `--scope`, or leave it out and PatchPilot picks the
+smallest scope that fits your request.
+
+| Scope | Stages | Changes the repository? |
+|---|---|---|
+| `plan` | planning | no |
+| `code_review` | code review | no |
+| `security` | security | no |
+| `review_and_security` | code review → security | no |
+| `plan_develop` | planning → development | yes: commits to a work branch (`--allow-write`) |
+| `full` | planning → development → review → security → release, with rework | yes: commits and a pull request (`--allow-write`) |
+
+**What review and security look at:**
+
+- With `--branch` pointing at a branch that has changes: **the diff** of that branch against the
+  default branch.
+- Without `--branch`: the agent picks up to 12 files that matter for your request and reviews
+  those. Name files in the request to steer it ("review `src/auth.py`").
+
+### Examples
+
+**"I want a plan, nothing changed."**
+
+```bash
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope plan "Plan adding rate limiting to the login endpoint"
+```
+
+**"Plan a fix for an issue."**
+
+```bash
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --issue 42 --scope plan "Plan a fix for this issue"
+```
+
+**"Review my branch."**
+
+```bash
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --branch feature/login --scope code_review "Review the changes on this branch"
+```
+
+**"Check my branch for security problems."**
+
+```bash
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --branch feature/login --scope security "Assess the changes on this branch for security issues"
+```
+
+**"Review and security-check my branch."**
+
+```bash
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --branch feature/login --scope review_and_security "Review and security-check this branch"
+```
+
+**"Make the change and open a pull request."** *(needs a GitHub token)*
+
+```bash
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope full --allow-write "Add a rate limit to the login endpoint"
+```
+
+**"Let PatchPilot choose."**
+
+```bash
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO "Is there anything insecure in how passwords are stored?"
+```
+
+---
+
+## Configuration
+
+All settings live in `.env` in the project folder. It is ignored by git and never copied into
+the Docker image. **After changing `.env`, restart the agents:** `docker compose up -d --build`.
+
+### Required
+
+| Setting | What to put there |
+|---|---|
+| `LLM_BASE_URL` | Your provider's URL, ending at `/v1`, for example `https://api.openai.com/v1`. Do not add `/chat/completions`. |
+| `LLM_API_KEY` | Your provider's key. A local server that needs none accepts any text. |
+| `LLM_MODEL` | The model name exactly as the provider lists it at `/v1/models`. |
+| `A2A_SERVICE_TOKEN` | A random secret shared by the orchestrator and the agents (see [Quick start](#3-fill-in-four-settings)). |
+
+### Create a GitHub token
+
+Needed for `plan_develop` and `full`, and for any private repository. A fine-grained token can be
+limited to the repositories you choose:
+
+1. On GitHub, open **Settings → Developer settings → Personal access tokens → Fine-grained
+   tokens → Generate new token**.
+2. **Repository access:** *Only select repositories*, and pick the repositories PatchPilot may
+   work on.
+3. **Permissions:** *Contents* → Read and write, and *Pull requests* → Read and write.
+   *Metadata* (read) is added automatically.
+4. **Expiration:** keep it short, for example 30 days.
+5. Put it in `.env` as `GITHUB_TOKEN=github_pat_...`, then run `docker compose up -d --build`.
+
+Before letting PatchPilot write to a repository you care about, protect its default branch on
+GitHub (required reviews, no force pushes). See [Security](#security).
+
+### Using a local model
+
+Running the model on your own machine or network works well, with a few settings:
+
+```dotenv
+LLM_BASE_URL=http://192.168.1.50:8080/v1    # the model server
+LLM_API_KEY=not-needed
+LLM_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit
+TRUSTED_HTTP_HOSTS=192.168.1.50             # allow plain http to this host
+LLM_MAX_TOKENS=4000                         # many local servers stop replies at 512 tokens otherwise
+LLM_TIMEOUT_S=300                           # local models are slower
+LLM_CONTEXT_TOKENS=7000                     # the server's context window
+LLM_REPLY_TOKENS=2000                       # room kept for the reply
+LLM_CHARS_PER_TOKEN=4                       # see below
+```
+
+- **Model on the same machine as Docker:** use `http://host.docker.internal:PORT/v1`. Inside a
+  container, `localhost` is the container itself.
+- **`LLM_CONTEXT_TOKENS`** makes PatchPilot check every prompt before sending it. Without it, an
+  oversized prompt can hang until the timeout. Large changes are then reviewed in parts, and
+  nothing is ever cut.
+- **`LLM_CHARS_PER_TOKEN`:** after a run, divide `prompt_chars` by `prompt_tokens` in any model
+  step of `report.json` to get your model's real ratio. Round down a little.
+
+### All settings
+
+**Model**
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `LLM_MAX_TOKENS` | not sent | Longest reply allowed. Set it for servers that cut replies short. |
+| `LLM_TIMEOUT_S` | `120` | Seconds allowed for one model call. |
+| `LLM_JSON_MODE` | `none` | `json_object` asks the provider to force JSON. Leave unset if the provider rejects it. |
+| `TRUSTED_HTTP_HOSTS` | empty | Hosts that may be reached over plain `http`, comma-separated. Everything else needs `https`, except `localhost`. |
+
+**Prompt size**
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `LLM_CONTEXT_TOKENS` | not set | The model's context window. When set, every prompt is checked before it is sent. |
+| `LLM_REPLY_TOKENS` | `2000` | Room kept free for the reply. |
+| `LLM_CHARS_PER_TOKEN` | `3.5` | Characters per token, for the size estimate. |
+| `MAX_PROMPT_CHARS` | `120000` | A hard cap on any prompt, also without a context window. |
+
+**GitHub**
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `GITHUB_TOKEN` | empty | See [Create a GitHub token](#create-a-github-token). Without it: public repositories, read-only. |
+| `GITHUB_BRANCH_PREFIX` | `patchpilot/` | Agents write only to branches that start with this. |
+| `GITHUB_API_URL` | `https://api.github.com` | The GitHub API address. |
+
+**Rework and reports**
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `REWORK_MAX_ROUNDS` | `2` | Most rework rounds in the `full` scope. `0` turns the loop off. |
+| `RUN_REPORT_DETAIL` | `summary` | `full` also stores every prompt and reply. They contain repository content: keep it off for private code. |
+| `PATCHPILOT_RUNS_DIR` | `runs` | Where reports are written when running without Docker. |
+
+---
+
+## Running without Docker
+
+You can run everything as local processes with [uv](https://docs.astral.sh/uv/) and Python
+3.11 or later.
+
+```bash
+uv sync
+```
+
+Start each agent in its own terminal. You only need the agents your scope uses; `code_review`,
+for example, needs only the code review agent.
+
+```bash
+uv run --env-file .env python -m agents.analysis_planning_agent      # port 9101
+uv run --env-file .env python -m agents.development_testing_agent    # port 9102
+uv run --env-file .env python -m agents.code_review_agent            # port 9103
+uv run --env-file .env python -m agents.security_agent               # port 9104
+uv run --env-file .env python -m agents.integration_release_agent    # port 9105
+```
+
+Then run a request from another terminal:
+
+```bash
+uv run --env-file .env python -m orchestrator --repo https://github.com/OWNER/REPO --scope plan "Plan adding input validation"
+```
+
+To check that an agent is up, read its card: `curl http://127.0.0.1:9103/.well-known/agent-card.json`.
+Agent addresses can be changed with `ANALYSIS_PLANNING_AGENT_URL`, `DEVELOPMENT_TESTING_AGENT_URL`,
+`CODE_REVIEW_AGENT_URL`, `SECURITY_AGENT_URL` and `INTEGRATION_RELEASE_AGENT_URL`.
+
+Do not mix the two ways: an orchestrator outside Docker cannot reach agents inside it, because
+no agent port is published.
+
+---
+
+## Command-line reference
+
+```
+orchestrator --repo REPO [--scope SCOPE] [--branch BRANCH] [--issue N] [--allow-write] [--max-rework N] REQUEST...
+```
+
+With Docker, start it as `docker compose run --rm orchestrator ...`; without Docker, as
+`uv run --env-file .env python -m orchestrator ...`.
+
+| Option | Required | Meaning |
+|---|---|---|
+| `REQUEST` | yes | What you want, in plain language |
+| `--repo` | yes | `https://github.com/owner/repo` or `owner/repo`. Other hosts are refused. |
+| `--scope` | no | `plan`, `code_review`, `security`, `review_and_security`, `plan_develop` or `full`. Without it, PatchPilot chooses. |
+| `--branch` | no | The branch to review. For writing scopes, the work branch (it must start with `GITHUB_BRANCH_PREFIX`); without it a new one is created. |
+| `--issue` | no | A GitHub issue number for the planning agent to read |
+| `--allow-write` | no | Allow commits and a pull request. Writing is never decided by the model alone. |
+| `--max-rework` | no | Most rework rounds for this run (default 2). `0` turns the loop off. |
+
+### Everyday Docker commands
+
+| Command | What it does |
+|---|---|
+| `docker compose ps` | Show which agents are running |
+| `docker compose logs -f security` | Follow one agent's log |
+| `docker compose up -d --build` | Rebuild and restart, after a code or `.env` change |
+| `docker compose down` | Stop and remove the containers |
+
+---
+
+## Troubleshooting
+
+| You see | What to do |
+|---|---|
+| `Missing required environment variable: ...` | The setting is missing from `.env`. Add it and run `docker compose up -d --build`. |
+| `Agents not available: ...` | Those agents are not running. Check `docker compose ps` and `docker compose logs`. |
+| `agent refused the service token` | The agents started with a different `A2A_SERVICE_TOKEN`. Run `docker compose up -d --build`. |
+| `LLM_BASE_URL must be https, except for a model on this machine` | Add the model's host to `TRUSTED_HTTP_HOSTS`, then rebuild. |
+| `Scope '...' changes the repository; allow it with --allow-write` | Add `--allow-write`, and make sure `GITHUB_TOKEN` is set. |
+| `writing to GitHub needs GITHUB_TOKEN` | Writing always needs a token, even on a public repository. See [Create a GitHub token](#create-a-github-token). |
+| `The request does not match a supported scope` | Rephrase the request, or pass `--scope`. |
+| `the reply did not match ...` | The model's reply was cut off or malformed. Set `LLM_MAX_TOKENS`, or use a stronger model. |
+| `the prompt is about N tokens, but the model takes at most M` | Planning or development input is too large for the model. Name fewer files, make a smaller change, or use a model with a larger context. |
+| A run hangs for many minutes, then fails | The prompt is too large and `LLM_CONTEXT_TOKENS` is not set. Set it (see [Using a local model](#using-a-local-model)). |
+| Review or security takes much longer than usual | The change is being reviewed in parts. The run report lists them under `review_parts`. |
+| `could not reach GitHub (ConnectError)` | A network or DNS hiccup. Reads are retried automatically; if it keeps happening, check your network or Docker's DNS. |
+| GitHub `403` or rate-limit errors | Without a token, GitHub allows about 60 requests an hour. Set `GITHUB_TOKEN`. |
+| Outcome `blocked`, no pull request | Working as designed: a critical or high finding is still open. The pending list and `report.md` show which; fix it, or run again. |
+
+---
+
+## Security
+
+**Before you let PatchPilot write to a repository:**
+
+- [ ] Protect the default branch on GitHub: required reviews, no force pushes.
+- [ ] Use a fine-grained token limited to that repository, with a short expiry.
+- [ ] Use a strong, private `A2A_SERVICE_TOKEN`.
+- [ ] Read every pull request in full before merging. Never merge automatically.
+
+**What PatchPilot does to keep you safe:**
+
+- **Writing needs your permission.** Scopes that change code need `--allow-write`. Writes go only
+  to branches starting with `GITHUB_BRANCH_PREFIX`, never to `.github/` (so agents cannot change
+  CI), and every file is checked before the first write.
+- **The model never holds your token.** Only agent code reads `GITHUB_TOKEN`; it never goes into
+  a prompt, a message between agents, or the orchestrator.
+- **Untrusted text stays data.** Repository files, diffs, issues and earlier reports go to the
+  model as data, with an instruction never to follow instructions inside them. Every reply is
+  checked against a schema.
+- **Gates are code.** Whether a pull request may open is decided by code from the findings, not
+  by the model.
+- **Agents are locked down.** Every message between services carries the shared token, compared
+  in constant time. Agent addresses come only from configuration. Containers run as a non-root
+  user, with a read-only filesystem, all capabilities dropped and no published ports.
+- **Encrypted connections.** The model and the agents must use `https`, except `localhost` and
+  hosts you list in `TRUSTED_HTTP_HOSTS`. With a plain-http model server, prompts and code travel
+  unencrypted on that network.
+- **Limits.** File size, prompt size, number of files and diff size are all capped.
 
 ---
 
@@ -535,27 +549,61 @@ passes, and what the report says happened.
 
 | Decision | Why |
 |---|---|
-| Each stage is a separate A2A agent service | Agents can be developed, restarted, scaled or replaced on their own, instead of one process chaining LLM calls. |
-| A fixed set of scopes, chosen by one LLM call (or `--scope`) | Runs stay predictable: the model picks a mode from a short list and never invents an agent sequence or skips a safety stage. |
+| Each stage is a separate A2A agent service | Agents can be developed, restarted, scaled or replaced on their own, instead of one process chaining model calls. |
+| A fixed set of scopes, chosen by one model call (or `--scope`) | Runs stay predictable: the model picks a mode from a short list and never invents an agent sequence or skips a safety stage. |
 | Agents fetch, think, apply; the model calls no tools | Works with small local models, and every GitHub action stays in reviewed code. The model never sees the GitHub token. |
-| Each stage receives only the previous stage's report | Smaller prompts for small context windows, and less room for one stage's text to steer another. Agents keep only what they need of it: development reads the plan's steps, and security reads the review's decision and where each finding is, not the reviewer's explanations. The gates always use the full reports. |
-| Every model reply and agent report is schema-validated | Downstream code works with typed, checked data, never free text. |
+| Each stage receives only the previous stage's report | Smaller prompts, and less room for one stage's text to steer another. Agents keep only what they need of it; the gates always use the full reports. |
+| Every model reply and agent report is schema-checked | Downstream code works with typed, checked data, never free text. |
 | Facts in reports are set by code | File lists, commit ids, gate results and readiness come from what actually happened, not from what the model claims. |
-| Gates are decided in code | A critical or high finding from code review or security blocks the pull request through one code check, not a model judgement. The gate does trust the severity the model assigned; static scanners are on the roadmap. |
-| Nothing is cut to make a prompt fit | Review and security must see every changed line. When the changes do not fit the model's context, they are reviewed in parts and the reports merged; other stages stop with a clear message instead of silently dropping input. |
-| "Completed" never hides a blocked release | A run has a `status` (did the pipeline run) and an `outcome` (ready, needs attention, blocked, no changes) with a list of pending items, and exit codes to match. |
-| Writing needs `--allow-write`; only the run's own work branch is written | The model can choose a scope but can never turn writing on. `.github/` is never written, and every file is checked before the first write. |
-| Retries only where they are safe | LLM calls and GitHub reads are retried; writes never are, because repeating a write could duplicate a branch, commit or pull request. Retries never multiply across layers. |
-| Every run leaves a report, even when it fails | A run that ends without a pull request must say exactly why. Reports hold metadata by default, not file contents or prompts. |
-| A bounded rework loop, at most 2 rounds | Blocking findings go back to development instead of ending the run. Model reviews are not perfectly consistent, so an unbounded loop could chase new findings forever: rounds are capped, and in a re-check reviewers mark earlier findings resolved or still open, and only a new critical finding can block. |
-| Non-blocking findings are never hidden | Medium and low findings do not stop a pull request, but code writes them into its description, so a person sees them before merging. |
+| Gates are decided in code | A critical or high finding from review or security blocks the pull request through one code check, not a model judgement. |
+| Nothing is cut to make a prompt fit | Review and security must see every changed line. Changes too large for one call are reviewed in parts and the reports merged; other stages stop with a clear message instead of silently dropping input. |
+| A bounded rework loop, at most two rounds | Blocking findings go back to development instead of ending the run. Rounds are capped and re-checks mark earlier findings resolved or still open, because model reviews are not perfectly consistent and could otherwise chase new findings forever. |
+| Non-blocking findings are never hidden | Medium and low findings do not stop a pull request, but code writes them into its description. |
+| "Completed" never hides a blocked release | A run has a status and an outcome, with a pending list and exit codes to match. |
+| Retries only where they are safe | Model calls and GitHub reads are retried; writes never are, because repeating a write could duplicate a branch, commit or pull request. |
+| Every run leaves a report | A run that ends without a pull request must say exactly why. |
 
-**Decided and planned next:**
+---
 
-- **`--resume <run id>`** continues a run from where it stopped, on the same branch; a blocked
-  run gets one more rework round. It refuses if anyone else has pushed to the branch.
-- **Stricter write guardrails:** only branches the run created, only files the plan named,
-  protected build and access files, and a `--dry-run` mode.
+## Project layout
+
+```
+PatchPilot/
+├── agents/                     one package per agent; each runs as its own server
+│   ├── analysis_planning_agent/    port 9101
+│   │   ├── __main__.py             the Agent Card, and starting the server
+│   │   ├── logic.py                run(): fetch → model → result
+│   │   └── prompts.py              the agent's instructions
+│   ├── development_testing_agent/  port 9102 (same files)
+│   ├── code_review_agent/          port 9103
+│   ├── security_agent/             port 9104
+│   └── integration_release_agent/  port 9105
+├── orchestrator/               runs once per request
+│   ├── __main__.py                 the command line
+│   ├── scope.py                    scopes, their stages and the rework rule
+│   ├── workflows.py                runs the stages, including the rework loop
+│   ├── client.py                   talks to the agents over A2A
+│   ├── outcome.py                  the run's outcome and pending list
+│   └── report.py                   writes report.md and report.json
+├── common/                     shared code
+│   ├── llm.py                      the only code that calls the model (retries, prompt budget)
+│   ├── github.py                   the only code that calls GitHub (reads, branch, commits, PR)
+│   ├── gates.py                    the gate rules and the findings record across rounds
+│   ├── stage.py                    shared agent steps: pick and read files, review in parts
+│   ├── a2a_server.py               turns a run() function into an A2A agent
+│   ├── trace.py                    records each step for the run report
+│   └── config.py                   required settings, trusted hosts
+├── schemas/                    the data exchanged between services (Pydantic models)
+├── runs/                       run reports (created on first run; not committed)
+├── Dockerfile                  one image for all six services
+├── docker-compose.yml          the five agents and the orchestrator on a private network
+├── .env.example                the settings template
+├── pyproject.toml, uv.lock     dependencies, with exact versions
+```
+
+Every agent is built the same way, in [common/a2a_server.py](common/a2a_server.py): `make_card()`
+describes it, `LogicExecutor` runs its `logic.run()` for each message and returns the result,
+`build_app()` adds the routes and the token check, and `serve()` starts it.
 
 ---
 
@@ -563,69 +611,48 @@ passes, and what the report says happened.
 
 **Add an agent**
 
-1. Copy an agent folder under `agents/`, and give it a new name and port.
+1. Copy an agent folder under `agents/` and give it a new name and port.
 2. Edit its `prompts.py`, its `logic.py` (`run(task) -> YourReport`) and its card in `__main__.py`.
 3. Add its report schema under `schemas/`.
 4. Register it in `AGENTS` in [orchestrator/workflows.py](orchestrator/workflows.py).
-5. Add a service for it in [docker-compose.yml](docker-compose.yml), and add its service name to
+5. Add a service for it in [docker-compose.yml](docker-compose.yml), and add its name to
    `TRUSTED_HTTP_HOSTS` there.
 
-**Add a scope**
+**Add a scope:** add a value to `Scope`, its stage list to `STAGES`, and one line describing it
+to `SCOPE_PROMPT`, all in [orchestrator/scope.py](orchestrator/scope.py). To give it a rework
+loop, add a rule to `REWORK` in the same file.
 
-Add a value to `Scope`, its stage list to `STAGES`, and one line describing it to `SCOPE_PROMPT`.
-All three are in [orchestrator/scope.py](orchestrator/scope.py).
-
-**Switch models**
-
-Change `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` in `.env`, then restart the agents.
-
----
-
-## Troubleshooting
-
-| Symptom | Cause and fix |
-|---|---|
-| `Missing required environment variable: ...` | The setting is not in `.env`, or the process was not started with `--env-file .env`. |
-| `LLM_BASE_URL must be https, except for a model on this machine` | Add the model host to `TRUSTED_HTTP_HOSTS` in `.env`, then run `docker compose up -d --build`. |
-| `Agents not available: ...` | Those agents are not running. Check `docker compose ps` or the agent's terminal. |
-| `agent refused the service token` | The agents and the orchestrator have different `A2A_SERVICE_TOKEN` values. Restart the agents after changing it. |
-| `Scope '...' changes the repository; allow it with --allow-write` | Add `--allow-write` and make sure `GITHUB_TOKEN` is set. |
-| `The request does not match a supported scope` | Rephrase the request, or pass `--scope`. |
-| A stage fails with "the reply did not match ..." | The reply was cut off or malformed. Set `LLM_MAX_TOKENS`, or use a stronger model. |
-| `the prompt is about N tokens, but the model takes at most M` | Planning or development input does not fit the model's context. Name fewer files in the request, make a smaller change, or use a model with a larger context. Review and security split large material instead of failing. |
-| A run hangs for many minutes and then fails | The prompt is larger than the model's context window and `LLM_CONTEXT_TOKENS` is not set. Set it (and `LLM_CHARS_PER_TOKEN`) so oversized prompts are caught before they are sent. |
-| Review or security takes much longer than usual | The changes did not fit in one call and are being reviewed in parts; the run report lists the parts under `review_parts`. |
-| GitHub `403` or rate-limit errors | Without a token, GitHub allows about 60 requests an hour. Set `GITHUB_TOKEN`. |
-| `LLM_BASE_URL` points to `localhost` inside Docker | Use `http://host.docker.internal:PORT/v1` instead. |
+**Switch models:** change `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` in `.env`, then run
+`docker compose up -d --build`.
 
 ---
 
 ## Limitations
 
-- **No code execution.** Agents cannot run tests, linters or builds. The development report
-  says so, and the release stage always marks pull requests `READY_WITH_WARNINGS`.
-- **Small context windows are slow, not lossy.** With a small local model, large changes are
-  reviewed in several parts, each a full LLM call. Problems that span parts may be missed, and
-  the report says when a review was split. Planning and development cannot be split: their
-  input must fit in one call.
-- **Prompt size is estimated, not counted.** The check uses `LLM_CHARS_PER_TOKEN`; set it from
-  a run report for your model.
-- **In-memory task store.** Agent task history is lost when an agent restarts.
-- **One shared GitHub token** for all agents. Planning, review and security only need read access.
+- **No code execution.** Agents cannot run tests, linters or builds yet; reports say so, and pull
+  requests are marked `READY_WITH_WARNINGS`.
+- **Review quality depends on the model.** A small local model may miss problems or report
+  findings that are not real. The gates trust the severities the model assigns.
+- **Small context windows are slow, not lossy.** Large changes are reviewed in parts, one model
+  call each; problems that span parts may be missed. Planning and development cannot be split,
+  so their input must fit in one call.
+- **Prompt size is estimated, not counted** (`LLM_CHARS_PER_TOKEN`).
+- **Agent task history is kept in memory** and lost when an agent restarts.
+- **One GitHub token for all agents.** Planning, review and security only need read access.
 - **No automated test suite** in the repository yet.
 
 ## Roadmap
 
-Next, in this order (reasons in [Design decisions](#design-decisions)):
+Next:
 
-1. `--resume <run id>`: continue a run from where it stopped, on the same branch; a blocked run
-   gets one more rework round
+- **Resume a run** with `--resume <run id>`: continue from where it stopped, on the same branch;
+  a blocked run gets one more rework round.
 
 Later:
 
-- Stricter write guardrails: only files the plan named, protected build and access files, and
-  `--dry-run`
+- Stricter write guardrails: only files the plan named, protected build and access files, and a
+  `--dry-run` mode
 - Sandbox containers that run the repository's tests before code review
 - An HTTP API for the orchestrator, so it can run as a long-lived service
 - Separate read-only and write GitHub tokens per agent
-- Automated tests with a stubbed LLM and GitHub
+- Automated tests with a stubbed model and GitHub
