@@ -67,7 +67,11 @@ vLLM, MLX). The model is chosen in `.env` and can be swapped without code change
 3. **Run the stages in order.** Each agent receives a small `StageInput` message: the request,
    the repository, the work branch, an optional issue number, and **only the report of the
    stage just before it**. The first failing stage stops the run.
-4. **Write the run report.** Every run, including one that fails, leaves a report in `runs/`
+4. **Rework when the gates fail** (`full` scope). After code review and security, the gates are
+   checked in code. If something blocks, every open finding goes back to development, most
+   severe first, and review and security check again, for at most 2 rounds (see
+   [Rework loop](#rework-loop)).
+5. **Write the run report.** Every run, including one that fails, leaves a report in `runs/`
    (see [Run report](#run-report)).
 
 ### Inside one agent
@@ -93,7 +97,8 @@ The LLM never sees the GitHub token and never makes network calls itself.
 | GitHub read could not connect (for example a failed DNS lookup) | Retried **twice**, waiting 1s, then 3s. Writes are never retried, so nothing is created twice. |
 | Agent unreachable, timed out, or returned output in the wrong shape | The stage fails and the run stops |
 | Agent reports `FAILED` or `BLOCKED` | The stage fails and the run stops. Its report is kept in the output. |
-| Code review or security report contains a critical or high finding, or the review decision is `BLOCKED` | The release stage refuses to open a pull request and reports `BLOCKED`. The run completes with outcome `blocked` and lists the findings as pending. |
+| Code review or security report contains a critical or high finding, or the review decision is `BLOCKED` | In the `full` scope, the findings go back to development for up to 2 rework rounds. If a blocking finding is still open after that, the release stage refuses to open a pull request and reports `BLOCKED`; the run completes with outcome `blocked` and lists the findings as pending. |
+| Only medium or low findings remain | The pull request is opened, with those findings listed in its description, and the run is marked `needs_attention`. |
 | A prompt would not fit the model's context (`LLM_CONTEXT_TOKENS`) | Review and security split the material into parts, review every part and merge the reports. Planning and development fail at once with a clear message. Nothing is ever cut from what is reviewed. The release stage, which only writes the pull request text, describes a diff that does not fit from its changed files and line counts. |
 
 Retries happen only around single LLM calls and GitHub reads. The orchestrator asks each agent
@@ -210,6 +215,7 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 | `LLM_REPLY_TOKENS` | `2000` | Room kept free for the model's reply. |
 | `LLM_CHARS_PER_TOKEN` | `3.5` | Characters per token, used to estimate prompt size. A run report shows the real ratio: `prompt_chars` divided by `prompt_tokens`. |
 | `MAX_PROMPT_CHARS` | `120000` | A hard cap on any prompt, also when no context window is set. |
+| `REWORK_MAX_ROUNDS` | `2` | Most rework rounds in the `full` scope when review or security block. `0` turns the loop off. `--max-rework` overrides it for one run. |
 | `RUN_REPORT_DETAIL` | `summary` | `full` also stores every prompt and model reply in the run report. They contain repository content, so keep it off for private repositories. |
 | `PATCHPILOT_RUNS_DIR` | `runs` | Where run reports are written when running without Docker. |
 
@@ -393,6 +399,7 @@ python -m orchestrator --repo REPO [--scope SCOPE] [--branch BRANCH] [--issue N]
 | `--branch` | no | The branch to review, or the work branch to write to. Writing scopes require the branch prefix. |
 | `--issue` | no | An issue number. The planning agent reads it. |
 | `--allow-write` | no | Allows scopes that change the repository. Writing is never decided by the LLM alone. |
+| `--max-rework` | no | Most rework rounds for this run (default `REWORK_MAX_ROUNDS`, or 2). `0` turns the loop off. |
 
 | Exit code | Meaning |
 |---|---|
@@ -438,10 +445,38 @@ The orchestrator prints one JSON object:
 `results` holds each stage's report, in its own schema from [schemas/](schemas/). Reports from
 the stages that ran, including one that failed or was blocked, are kept.
 
-**Gates.** Before the release stage, the orchestrator checks the code review and security reports
-in code ([common/gates.py](common/gates.py)). A critical or high finding from either, or a review
-decision of `BLOCKED`, blocks the pull request. A review that asks for changes with only medium or
-low findings lets the pull request open, with the run marked `needs_attention`.
+**Gates.** After code review and security, the orchestrator checks their findings in code
+([common/gates.py](common/gates.py)). A critical or high finding from either, or a review
+decision of `BLOCKED`, blocks the pull request. Findings that do not block (medium, low, and in a
+re-check new high ones) are listed in the pull request description and in `pending`, and the run
+is marked `needs_attention`.
+
+### Rework loop
+
+In the `full` scope, a failed gate does not end the run straight away:
+
+```
+plan → develop → review → security ─ gates pass ──────────────► release (pull request)
+                    ▲                    │ blocking findings, rounds left
+                    └── develop (fix) ◄──┘ every open finding, most severe first
+                         rounds used up, still blocking → no pull request (outcome blocked)
+```
+
+1. **Development fixes.** It receives every open finding from review and security, blocking ones
+   first (critical, then high), then medium and low. Blocking ones must be fixed. It reads the
+   files from the work branch, so its earlier changes are kept, and commits the fixes there.
+2. **Review and security re-check.** Each receives its own earlier open findings and reports each
+   one `resolved` or `still_open`; only new problems are listed as findings. A finding that is
+   not mentioned stays open.
+3. **The gates are checked again.** Earlier blocking findings still open keep blocking. A new
+   finding blocks only if it is critical, so rounds converge instead of chasing fresh findings.
+4. **After at most 2 rounds** (`REWORK_MAX_ROUNDS`, `--max-rework`): if nothing blocks, the pull
+   request opens and its description lists the open findings and the ones fixed during rework.
+   Otherwise no pull request is opened, and the blocking findings are listed as pending.
+
+Only quality problems start a rework round. A network error, a timeout or an agent that is down
+fails the stage instead. Each round adds three LLM-heavy stages, about 6–7 minutes on a small
+local model.
 
 | Stage | Report | Key verdict |
 |---|---|---|
@@ -512,13 +547,11 @@ passes, and what the report says happened.
 | Writing needs `--allow-write`; only the run's own work branch is written | The model can choose a scope but can never turn writing on. `.github/` is never written, and every file is checked before the first write. |
 | Retries only where they are safe | LLM calls and GitHub reads are retried; writes never are, because repeating a write could duplicate a branch, commit or pull request. Retries never multiply across layers. |
 | Every run leaves a report, even when it fails | A run that ends without a pull request must say exactly why. Reports hold metadata by default, not file contents or prompts. |
+| A bounded rework loop, at most 2 rounds | Blocking findings go back to development instead of ending the run. Model reviews are not perfectly consistent, so an unbounded loop could chase new findings forever: rounds are capped, and in a re-check reviewers mark earlier findings resolved or still open, and only a new critical finding can block. |
+| Non-blocking findings are never hidden | Medium and low findings do not stop a pull request, but code writes them into its description, so a person sees them before merging. |
 
 **Decided and planned next:**
 
-- **A bounded rework loop.** Review and security findings go back to development on the same
-  branch, then review and security run again, for **at most 2 rounds**, because model reviews are
-  not perfectly consistent and an unbounded loop could chase new findings forever. Only quality
-  failures are reworked; network errors and timeouts are resumed instead.
 - **`--resume <run id>`** continues a run from where it stopped, on the same branch; a blocked
   run gets one more rework round. It refuses if anyone else has pushed to the branch.
 - **Stricter write guardrails:** only branches the run created, only files the plan named,
@@ -585,8 +618,8 @@ Change `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` in `.env`, then restart the
 
 Next, in this order (reasons in [Design decisions](#design-decisions)):
 
-1. `--resume <run id>`: continue a run from where it stopped, on the same branch
-2. A rework loop: review and security findings go back to development, at most 2 rounds
+1. `--resume <run id>`: continue a run from where it stopped, on the same branch; a blocked run
+   gets one more rework round
 
 Later:
 
