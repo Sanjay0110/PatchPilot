@@ -93,7 +93,8 @@ The LLM never sees the GitHub token and never makes network calls itself.
 | GitHub read could not connect (for example a failed DNS lookup) | Retried **twice**, waiting 1s, then 3s. Writes are never retried, so nothing is created twice. |
 | Agent unreachable, timed out, or returned output in the wrong shape | The stage fails and the run stops |
 | Agent reports `FAILED` or `BLOCKED` | The stage fails and the run stops. Its report is kept in the output. |
-| Security report contains a critical or high finding | The release stage refuses to open a pull request (`BLOCKED`) |
+| Code review or security report contains a critical or high finding, or the review decision is `BLOCKED` | The release stage refuses to open a pull request and reports `BLOCKED`. The run completes with outcome `blocked` and lists the findings as pending. |
+| A prompt would not fit the model's context (`LLM_CONTEXT_TOKENS`) | Review and security split the material into parts, review every part and merge the reports. Planning and development fail at once with a clear message. Nothing is ever cut from what is reviewed. The release stage, which only writes the pull request text, describes a diff that does not fit from its changed files and line counts. |
 
 Retries happen only around single LLM calls and GitHub reads. The orchestrator asks each agent
 once, so retries never multiply.
@@ -117,13 +118,15 @@ PatchPilot/
 │   ├── __main__.py                      command-line entry
 │   ├── scope.py                         scopes, their stage lists, and the scope LLM call
 │   ├── workflows.py                     agent registry, discovery, stage runner, run_pipeline()
+│   ├── outcome.py                       what a finished run means: outcome and pending items
 │   ├── client.py                        A2A client: fetch a card, ask an agent, validate the reply
 │   └── report.py                        builds the run report and writes report.json / report.md
 ├── common/                              shared library; never runs on its own
 │   ├── a2a_server.py                    Agent Card, executor, bearer-token check, web app, server
 │   ├── llm.py                           the only code that calls the LLM (OpenAI-style API + retries)
 │   ├── github.py                        the only code that calls GitHub (read, branch, commit, PR)
-│   ├── stage.py                         steps agents share: parse input, pick files, read files
+│   ├── stage.py                         steps agents share: pick and read files, review in parts
+│   ├── gates.py                         the gates over review and security reports, decided in code
 │   ├── trace.py                         records the steps of one run for the run report
 │   └── config.py                        required settings, trusted plain-http hosts
 ├── schemas/                             the contract: Pydantic models exchanged between processes
@@ -203,6 +206,10 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 | `LLM_MAX_TOKENS` | not sent | Maximum reply length. Set it for servers that cut replies short by default (many local servers stop at 512 tokens). |
 | `LLM_TIMEOUT_S` | `120` | Seconds allowed for one LLM call. Raise it for slow local models. |
 | `LLM_JSON_MODE` | `none` | `json_object` asks the provider to force JSON output. Leave it unset for providers that reject it. |
+| `LLM_CONTEXT_TOKENS` | not set | The model's context window. When set, every prompt is checked before it is sent and must leave `LLM_REPLY_TOKENS` free. Set it for small local models. |
+| `LLM_REPLY_TOKENS` | `2000` | Room kept free for the model's reply. |
+| `LLM_CHARS_PER_TOKEN` | `3.5` | Characters per token, used to estimate prompt size. A run report shows the real ratio: `prompt_chars` divided by `prompt_tokens`. |
+| `MAX_PROMPT_CHARS` | `120000` | A hard cap on any prompt, also when no context window is set. |
 | `RUN_REPORT_DETAIL` | `summary` | `full` also stores every prompt and model reply in the run report. They contain repository content, so keep it off for private repositories. |
 | `PATCHPILOT_RUNS_DIR` | `runs` | Where run reports are written when running without Docker. |
 
@@ -387,8 +394,11 @@ python -m orchestrator --repo REPO [--scope SCOPE] [--branch BRANCH] [--issue N]
 | `--issue` | no | An issue number. The planning agent reads it. |
 | `--allow-write` | no | Allows scopes that change the repository. Writing is never decided by the LLM alone. |
 
-Exit code `0` means every stage completed. Exit code `1` means a stage failed, the input was
-invalid, a setting is missing, or an agent is down.
+| Exit code | Meaning |
+|---|---|
+| `0` | Ready: every stage completed and nothing is pending (for `full`, the pull request is open and every gate passed). |
+| `2` | Finished, but blocked by a gate, without changes, or with items a person should look at (see `outcome` and `pending`). A review-only or security-only run that finds issues also exits `2`. |
+| `1` | A stage failed, the input was invalid, a setting is missing, or an agent is down. |
 
 ---
 
@@ -399,6 +409,8 @@ The orchestrator prints one JSON object:
 ```json
 {
   "status": "completed",
+  "outcome": "needs_attention",
+  "pending": ["[code_review] high: Missing input validation (src/login.py:42)"],
   "run_id": "3f9a1c2e",
   "scope": "code_review",
   "repo": "owner/repo",
@@ -407,14 +419,29 @@ The orchestrator prints one JSON object:
     "code_review": { "status": "COMPLETED", "decision": "CHANGES_REQUESTED", "findings": [ ... ] }
   },
   "failed_stage": null,
+  "blocked_stage": null,
   "error": null,
   "report": "runs/20261205-103149-3f9a1c2e"
 }
 ```
 
-`results` holds each stage's report, in its own schema from [schemas/](schemas/). On failure,
-`status` is `failed`, and `failed_stage` and `error` say where and why. Reports from the stages
-that ran, including the one that failed or was blocked, are kept.
+`status` says whether the pipeline ran: `completed`, or `failed` when a stage broke (with
+`failed_stage` and `error`). When it completed, `outcome` says what the result means:
+
+| Outcome | Meaning |
+|---|---|
+| `ready` | Nothing is left to do: for `full`, the pull request is open and every gate passed. |
+| `needs_attention` | Finished, and `pending` lists findings, a review that asked for changes, or open items. |
+| `blocked` | A gate (or an agent) stopped the run on purpose; `blocked_stage` names where. No pull request. |
+| `no_changes` | The work branch has no changes, so there was nothing to release. |
+
+`results` holds each stage's report, in its own schema from [schemas/](schemas/). Reports from
+the stages that ran, including one that failed or was blocked, are kept.
+
+**Gates.** Before the release stage, the orchestrator checks the code review and security reports
+in code ([common/gates.py](common/gates.py)). A critical or high finding from either, or a review
+decision of `BLOCKED`, blocks the pull request. A review that asks for changes with only medium or
+low findings lets the pull request open, with the run marked `needs_attention`.
 
 | Stage | Report | Key verdict |
 |---|---|---|
@@ -476,24 +503,22 @@ passes, and what the report says happened.
 | Each stage is a separate A2A agent service | Agents can be developed, restarted, scaled or replaced on their own, instead of one process chaining LLM calls. |
 | A fixed set of scopes, chosen by one LLM call (or `--scope`) | Runs stay predictable: the model picks a mode from a short list and never invents an agent sequence or skips a safety stage. |
 | Agents fetch, think, apply; the model calls no tools | Works with small local models, and every GitHub action stays in reviewed code. The model never sees the GitHub token. |
-| Each stage receives only the previous stage's report | Smaller prompts for small context windows, and less room for one stage's text to steer another. |
+| Each stage receives only the previous stage's report | Smaller prompts for small context windows, and less room for one stage's text to steer another. Agents keep only what they need of it: development reads the plan's steps, and security reads the review's decision and where each finding is, not the reviewer's explanations. The gates always use the full reports. |
 | Every model reply and agent report is schema-validated | Downstream code works with typed, checked data, never free text. |
 | Facts in reports are set by code | File lists, commit ids, gate results and readiness come from what actually happened, not from what the model claims. |
-| Gates are decided in code | A critical or high security finding blocks the pull request through a code check, not a model judgement. The gate does trust the severity the model assigned; static scanners are on the roadmap. |
+| Gates are decided in code | A critical or high finding from code review or security blocks the pull request through one code check, not a model judgement. The gate does trust the severity the model assigned; static scanners are on the roadmap. |
+| Nothing is cut to make a prompt fit | Review and security must see every changed line. When the changes do not fit the model's context, they are reviewed in parts and the reports merged; other stages stop with a clear message instead of silently dropping input. |
+| "Completed" never hides a blocked release | A run has a `status` (did the pipeline run) and an `outcome` (ready, needs attention, blocked, no changes) with a list of pending items, and exit codes to match. |
 | Writing needs `--allow-write`; only the run's own work branch is written | The model can choose a scope but can never turn writing on. `.github/` is never written, and every file is checked before the first write. |
 | Retries only where they are safe | LLM calls and GitHub reads are retried; writes never are, because repeating a write could duplicate a branch, commit or pull request. Retries never multiply across layers. |
 | Every run leaves a report, even when it fails | A run that ends without a pull request must say exactly why. Reports hold metadata by default, not file contents or prompts. |
 
 **Decided and planned next:**
 
-- **Code review can block the pull request** when it has high or critical findings, through one
-  gate check in code shared by the orchestrator and the release stage.
 - **A bounded rework loop.** Review and security findings go back to development on the same
   branch, then review and security run again, for **at most 2 rounds**, because model reviews are
   not perfectly consistent and an unbounded loop could chase new findings forever. Only quality
   failures are reworked; network errors and timeouts are resumed instead.
-- **A run outcome** (`ready`, `needs_attention`, `blocked`, `no_changes`) with a list of pending
-  items, so "completed" never hides a blocked release.
 - **`--resume <run id>`** continues a run from where it stopped, on the same branch; a blocked
   run gets one more rework round. It refuses if anyone else has pushed to the branch.
 - **Stricter write guardrails:** only branches the run created, only files the plan named,
@@ -534,7 +559,9 @@ Change `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` in `.env`, then restart the
 | `Scope '...' changes the repository; allow it with --allow-write` | Add `--allow-write` and make sure `GITHUB_TOKEN` is set. |
 | `The request does not match a supported scope` | Rephrase the request, or pass `--scope`. |
 | A stage fails with "the reply did not match ..." | The reply was cut off or malformed. Set `LLM_MAX_TOKENS`, or use a stronger model. |
-| A run hangs for many minutes and then fails | The prompt is larger than the model's context window. Review a branch (`--branch`) so only the diff is sent, or name specific files in the request. |
+| `the prompt is about N tokens, but the model takes at most M` | Planning or development input does not fit the model's context. Name fewer files in the request, make a smaller change, or use a model with a larger context. Review and security split large material instead of failing. |
+| A run hangs for many minutes and then fails | The prompt is larger than the model's context window and `LLM_CONTEXT_TOKENS` is not set. Set it (and `LLM_CHARS_PER_TOKEN`) so oversized prompts are caught before they are sent. |
+| Review or security takes much longer than usual | The changes did not fit in one call and are being reviewed in parts; the run report lists the parts under `review_parts`. |
 | GitHub `403` or rate-limit errors | Without a token, GitHub allows about 60 requests an hour. Set `GITHUB_TOKEN`. |
 | `LLM_BASE_URL` points to `localhost` inside Docker | Use `http://host.docker.internal:PORT/v1` instead. |
 
@@ -544,11 +571,12 @@ Change `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` in `.env`, then restart the
 
 - **No code execution.** Agents cannot run tests, linters or builds. The development report
   says so, and the release stage always marks pull requests `READY_WITH_WARNINGS`.
-- **The release gate sees only the security report.** Each stage receives only the report of
-  the stage before it, so the code-review verdict does not block the release.
-- **Small context windows.** Prompt size limits are fixed in code (30,000 characters per file,
-  120,000 in total) and sized for large models. Small local models can overflow on whole-file
-  reviews, and lock files are not yet skipped.
+- **Small context windows are slow, not lossy.** With a small local model, large changes are
+  reviewed in several parts, each a full LLM call. Problems that span parts may be missed, and
+  the report says when a review was split. Planning and development cannot be split: their
+  input must fit in one call.
+- **Prompt size is estimated, not counted.** The check uses `LLM_CHARS_PER_TOKEN`; set it from
+  a run report for your model.
 - **In-memory task store.** Agent task history is lost when an agent restarts.
 - **One shared GitHub token** for all agents. Planning, review and security only need read access.
 - **No automated test suite** in the repository yet.
@@ -557,13 +585,8 @@ Change `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` in `.env`, then restart the
 
 Next, in this order (reasons in [Design decisions](#design-decisions)):
 
-1. Prompt size limits configurable from `.env`, lock files skipped, and a token estimate before
-   each call
-2. One gate check in code for review and security, so a review with high or critical findings
-   also blocks the pull request; a run `outcome` (`ready`, `needs_attention`, `blocked`) with a
-   list of pending items
-3. `--resume <run id>`: continue a run from where it stopped, on the same branch
-4. A rework loop: review and security findings go back to development, at most 2 rounds
+1. `--resume <run id>`: continue a run from where it stopped, on the same branch
+2. A rework loop: review and security findings go back to development, at most 2 rounds
 
 Later:
 
