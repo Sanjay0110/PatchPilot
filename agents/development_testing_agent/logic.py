@@ -13,7 +13,7 @@ import logging
 from pydantic import ValidationError
 
 from common import github, llm
-from common.stage import DATA_RULE, MAX_LISTED, MAX_PICKED, parse_input, pick_files, read_files
+from common.stage import DATA_RULE, MAX_LISTED, MAX_PICKED, parse_input, pick_files, read_files, useful_paths
 from schemas.analysis_planning import ImplementationPlan
 from schemas.common import AgentStatus
 from schemas.development_testing import DevelopmentDraft, DevelopmentResult, ImplementationChange
@@ -27,6 +27,20 @@ MAX_CHANGED_FILES = 20
 WRITE_RULE = """Return every file you create or change in `files`, each with its complete new content.
 Give whole files, never fragments or diffs. Leave out files you did not change.
 You cannot delete or rename files. Keep the change as small as the plan allows."""
+
+
+def plan_for_development(previous_result: dict | None) -> dict | None:
+    """The parts of the plan that development needs. Alternatives, risks and the repository
+    summary stay in the plan's own report; leaving them out keeps the prompt small."""
+    try:
+        plan = ImplementationPlan.model_validate(previous_result)
+    except ValidationError:
+        return previous_result  # not a plan we know: pass it on as it came
+    return plan.model_dump(
+        mode="json",
+        include={"task_summary", "selected_approach", "requirements", "relevant_files",
+                 "implementation_plan", "testing_requirements"},
+    )
 
 
 def files_named_in_plan(previous_result: dict | None, existing: set[str]) -> list[str]:
@@ -56,8 +70,8 @@ async def run(task: str) -> DevelopmentResult:
     material = {
         "request": stage_input.request,
         "repository": repo,
-        "plan": stage_input.previous_result,
-        "all_file_paths": paths[:MAX_LISTED],
+        "plan": plan_for_development(stage_input.previous_result),
+        "all_file_paths": useful_paths(paths)[:MAX_LISTED],
         "files": await read_files(repo, base, to_read),
     }
     draft = await llm.call_llm(

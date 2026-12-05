@@ -9,7 +9,7 @@
 import json
 
 from common import github, llm
-from common.stage import DATA_RULE, MAX_LISTED, parse_input, pick_files, read_files
+from common.stage import DATA_RULE, MAX_LISTED, parse_input, pick_files, read_files, useful_paths
 from schemas.analysis_planning import ImplementationPlan
 
 from .prompts import SYSTEM_PROMPT
@@ -30,7 +30,7 @@ async def run(task: str) -> ImplementationPlan:
         "repository": repo,
         "branch": base,
         "issue": issue,
-        "all_file_paths": paths[:MAX_LISTED],
+        "all_file_paths": useful_paths(paths)[:MAX_LISTED],
         "files": await read_files(repo, base, picked),
     }
     return await llm.call_llm(f"{SYSTEM_PROMPT}\n\n{DATA_RULE}", json.dumps(material), ImplementationPlan)

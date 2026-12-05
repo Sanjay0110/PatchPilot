@@ -9,11 +9,23 @@ model servers (Ollama, LM Studio, vLLM, ...) accept. The model is chosen in .env
   LLM_MODEL      the model name exactly as that provider spells it
 
 To switch models, change those three values. No code changes.
+
+Prompt size (optional; see .env.example):
+
+  LLM_CONTEXT_TOKENS   the model's context window. When set, a prompt that would not leave
+                       LLM_REPLY_TOKENS free for the reply is refused before it is sent.
+  LLM_REPLY_TOKENS     room kept free for the reply (default 2000)
+  LLM_CHARS_PER_TOKEN  characters per token, for the estimate (default 3.5)
+  MAX_PROMPT_CHARS     a hard cap on any prompt, also when no context is set (default 120000)
+
+Nothing is ever cut from a prompt to make it fit. Callers that can split their work (review
+and security, see common/stage.py) use prompt_limit_chars() and prompt_chars() to plan the parts.
 """
 
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from typing import TypeVar
@@ -48,6 +60,73 @@ class _TryAgain(Exception):
     """This one call failed in a way that the next try might fix."""
 
 
+# ---------- Prompt size ----------
+
+def _int_env(name: str, default: int | None = None) -> int | None:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    if not value.isdigit() or int(value) < 1:
+        raise RuntimeError(f"{name} must be a positive whole number")
+    return int(value)
+
+
+CONTEXT_TOKENS = _int_env("LLM_CONTEXT_TOKENS")             # None: the model's limit is not known
+REPLY_TOKENS = _int_env("LLM_REPLY_TOKENS", 2000)
+CHARS_PER_TOKEN = float(os.environ.get("LLM_CHARS_PER_TOKEN", "").strip() or 3.5)
+MAX_PROMPT_CHARS = _int_env("MAX_PROMPT_CHARS", 120_000)
+
+if CONTEXT_TOKENS is not None and CONTEXT_TOKENS <= REPLY_TOKENS:
+    raise RuntimeError("LLM_CONTEXT_TOKENS must be larger than LLM_REPLY_TOKENS")
+if CHARS_PER_TOKEN <= 0:
+    raise RuntimeError("LLM_CHARS_PER_TOKEN must be a positive number")
+
+
+def estimate_tokens(chars: int) -> int:
+    return math.ceil(chars / CHARS_PER_TOKEN)
+
+
+def prompt_limit_chars() -> int:
+    """The largest prompt, in characters, that may be sent to the model."""
+    if CONTEXT_TOKENS is None:
+        return MAX_PROMPT_CHARS
+    return min(MAX_PROMPT_CHARS, int((CONTEXT_TOKENS - REPLY_TOKENS) * CHARS_PER_TOKEN))
+
+
+def _schema_text(output: type[BaseModel]) -> str:
+    """The output schema, compact: no decorative titles, no spaces. Property names are kept."""
+
+    def strip(node):
+        if isinstance(node, dict):
+            return {k: strip(v) for k, v in node.items() if not (k == "title" and isinstance(v, str))}
+        if isinstance(node, list):
+            return [strip(v) for v in node]
+        return node
+
+    return json.dumps(strip(output.model_json_schema()), separators=(",", ":"))
+
+
+def _system_message(system: str, output: type[BaseModel]) -> str:
+    return f"{system}\n\n{JSON_RULE}\n{_schema_text(output)}"
+
+
+def prompt_chars(system: str, text: str, output: type[BaseModel]) -> int:
+    """The size of the prompt call_llm() would send for these inputs."""
+    return len(_system_message(system, output)) + len(text)
+
+
+def _too_large_message(chars: int) -> str:
+    limit = prompt_limit_chars()
+    if CONTEXT_TOKENS is None:
+        return f"the prompt is {chars} characters; MAX_PROMPT_CHARS allows {limit}. Nothing was cut."
+    return (
+        f"the prompt is about {estimate_tokens(chars)} tokens, but the model takes at most "
+        f"{CONTEXT_TOKENS - REPLY_TOKENS} for a prompt (LLM_CONTEXT_TOKENS {CONTEXT_TOKENS} minus "
+        f"LLM_REPLY_TOKENS {REPLY_TOKENS}). Nothing was cut: use a model with a larger context, "
+        f"or a smaller request or change."
+    )
+
+
 def _settings() -> tuple[str, str, str]:
     """Read the provider settings. Read on each call, so a missing value fails clearly."""
     base_url = require_env("LLM_BASE_URL").rstrip("/")
@@ -60,11 +139,10 @@ def _settings() -> tuple[str, str, str]:
 
 def _request_body(model: str, system: str, text: str, output: type[BaseModel]) -> dict:
     """The schema goes into the prompt, because that works with every provider."""
-    schema = json.dumps(output.model_json_schema())
     body: dict = {
         "model": model,
         "messages": [
-            {"role": "system", "content": f"{system}\n\n{JSON_RULE}\n{schema}"},
+            {"role": "system", "content": _system_message(system, output)},
             {"role": "user", "content": text},
         ],
     }
@@ -136,13 +214,19 @@ async def call_llm(system: str, text: str, output: type[T]) -> T:
     base_url, key, model = _settings()
     body = _request_body(model, system, text, output)
     calls = MAX_RETRIES + 1
-    prompt_chars = sum(len(m["content"]) for m in body["messages"])
+    size = sum(len(m["content"]) for m in body["messages"])
+    if size > prompt_limit_chars():
+        # Fail at once: an oversized prompt would only wait out timeouts and retries.
+        message = _too_large_message(size)
+        trace.record("llm", purpose=output.__name__, model=model, prompt_chars=size,
+                     estimated_tokens=estimate_tokens(size), error=message)
+        raise LLMError(message)
 
     async with httpx.AsyncClient(timeout=TIMEOUT_S) as http:
         for call in range(1, calls + 1):
             started = time.monotonic()
             content, usage = "", None
-            step = {"purpose": output.__name__, "model": model, "attempt": call, "prompt_chars": prompt_chars}
+            step = {"purpose": output.__name__, "model": model, "attempt": call, "prompt_chars": size}
             try:
                 content, usage = await _post(http, f"{base_url}/chat/completions", key, body)
                 result = _parse(content, output)
