@@ -80,8 +80,10 @@ class RunRecorder:
         stage.finished_at = _now()
         stage.seconds = _seconds(stage.started_at, stage.finished_at)
         stage.status, stage.report, stage.error, stage.steps = status, report, error, steps
-        if status != "completed" and self.report.failed_stage is None:
+        if status == "failed" and self.report.failed_stage is None:
             self.report.failed_stage, self.report.error = name, error
+        elif status == "blocked" and self.report.blocked_stage is None:
+            self.report.blocked_stage = name  # stopped on purpose: the run still completes
 
     def finish(self, orchestrator_steps: list[dict], error: str | None = None) -> RunReport:
         """Close the report. `error` means the run could not start or stopped unexpectedly."""
@@ -96,6 +98,11 @@ class RunRecorder:
         else:
             report.status = "completed"
         return report
+
+    def assessed(self, outcome, pending: list[str], gates) -> RunReport:
+        """Add what the run means (see orchestrator/outcome.py)."""
+        self.report.outcome, self.report.pending, self.report.gates = outcome, pending, gates
+        return self.report
 
 
 # ---------- Saving ----------
@@ -214,6 +221,7 @@ def render_markdown(report: RunReport) -> str:
     out = [f"# PatchPilot run {report.run_id}", ""]
     rows = [
         ("Status", report.status),
+        ("Outcome", report.outcome),
         ("Repository", report.repo or report.repo_link),
         ("Scope", report.scope),
         ("Work branch", report.branch),
@@ -224,8 +232,18 @@ def render_markdown(report: RunReport) -> str:
     ]
     if report.error:
         rows.append(("Stopped", f"{report.failed_stage or 'before the stages'}: {report.error}"))
+    if report.blocked_stage:
+        rows.append(("Blocked at", report.blocked_stage))
     out += ["| | |", "|---|---|", *(f"| {k} | {_cell(v)} |" for k, v in rows), ""]
     out += ["**Request**", "", _fence(report.request), ""]
+
+    if report.pending:
+        out += ["## Pending", "", _fence("\n".join(f"- {item}" for item in report.pending)), ""]
+    if report.gates is not None:
+        out += ["## Gates", "", f"Passed: **{'yes' if report.gates.passed else 'no'}**", "",
+                "| Gate | Status | Details |", "|---|---|---|"]
+        out += [f"| {_cell(c.name)} | {_cell(c.status)} | {_cell(c.details)} |" for c in report.gates.checks]
+        out.append("")
 
     if report.stages:
         out += ["## Stages", "", "| # | Stage | Status | Time | Received report of | Outcome |", "|---|---|---|---|---|---|"]

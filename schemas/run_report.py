@@ -9,8 +9,16 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from schemas.common import GateSummary
+
 StageStatus = Literal["completed", "failed", "blocked", "not_run"]
 RunStatus = Literal["running", "completed", "failed", "error"]
+# What a completed run means (orchestrator/outcome.py):
+#   ready            nothing left to do: e.g. the pull request is open and every gate passed
+#   needs_attention  finished, but `pending` lists findings or open items for a person
+#   blocked          a gate or an agent stopped the run on purpose (no pull request)
+#   no_changes       the work branch has no changes, so there was nothing to release
+Outcome = Literal["ready", "needs_attention", "blocked", "no_changes"]
 
 
 class StageRecord(BaseModel):
@@ -31,9 +39,11 @@ class StageRecord(BaseModel):
 
 class RunReport(BaseModel):
     run_id: str
-    # completed: every stage completed. failed: a stage failed or was blocked.
-    # error: the run could not start or stopped unexpectedly (see `error`).
+    # completed: the pipeline ran to its end, or a stage stopped it on purpose (blocked; see
+    # `outcome`). failed: a stage failed. error: the run could not start or stopped unexpectedly.
     status: RunStatus = "running"
+    outcome: Outcome | None = None      # set when status is completed
+    pending: list[str] = Field(default_factory=list)  # what a person still has to look at or do
     started_at: datetime
     finished_at: datetime | None = None
     seconds: float | None = None
@@ -47,6 +57,8 @@ class RunReport(BaseModel):
     allow_write: bool = False
 
     stages: list[StageRecord] = Field(default_factory=list)
+    gates: GateSummary | None = None    # the gates over the review and security reports, when there were any
     failed_stage: str | None = None
+    blocked_stage: str | None = None
     error: str | None = None
     orchestrator_steps: list[dict] = Field(default_factory=list)  # scope choice, agent checks

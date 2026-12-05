@@ -1,7 +1,7 @@
 
 from enum import StrEnum
 from pydantic import BaseModel, Field
-from schemas.common import AgentStatus
+from schemas.common import AgentStatus, CheckResult  # CheckResult lives in common; kept importable here
 
 
 class ReleaseReadiness(StrEnum):
@@ -9,12 +9,6 @@ class ReleaseReadiness(StrEnum):
     READY_WITH_WARNINGS = "READY_WITH_WARNINGS"
     NOT_READY = "NOT_READY"
     BLOCKED = "BLOCKED"
-
-
-class CheckResult(BaseModel):
-    name: str
-    status: str
-    details: str | None = None
 
 
 class PullRequest(BaseModel):

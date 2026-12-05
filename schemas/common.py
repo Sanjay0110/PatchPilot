@@ -2,7 +2,7 @@
 
 from enum import StrEnum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 MAX_AGENT_INPUT_CHARS = 200_000
@@ -52,6 +52,29 @@ class FileReference(BaseModel):
     reason: str | None = None
 
 
+class CheckResult(BaseModel):
+    """One check, such as a gate: passed, warning, failed or not_available."""
+    name: str
+    status: str
+    details: str | None = None
+
+
+class BlockingFinding(BaseModel):
+    """A finding that blocks the pull request, and where it came from."""
+    stage: str
+    severity: Severity
+    title: str
+    file: str | None = None
+    line: int | None = None
+
+
+class GateSummary(BaseModel):
+    """The gates, decided in code from the review and security reports (common/gates.py)."""
+    passed: bool
+    checks: list[CheckResult] = Field(default_factory=list)
+    blocking: list[BlockingFinding] = Field(default_factory=list)
+
+
 class StageInput(BaseModel):
     """What the orchestrator sends to every agent."""
     request: str
@@ -60,3 +83,4 @@ class StageInput(BaseModel):
     issue: int | None = None              # an issue number, when the request is about one
     previous_stage: str | None = None
     previous_result: dict | None = None   # the report of the stage just before this one
+    gates: GateSummary | None = None      # for the release stage: the gates over all earlier reports

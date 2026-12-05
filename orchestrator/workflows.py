@@ -24,11 +24,12 @@ from pydantic import BaseModel
 from common import trace
 from common.github import GitHubError, check_branch, parse_repo
 from common.config import plain_http_allowed
-from orchestrator import report
+from orchestrator import outcome, report
 from orchestrator.client import AgentError, ask_agent, fetch_card, open_http
 from orchestrator.report import RunRecorder
 from orchestrator.scope import STAGES, Scope, choose_scope
-from schemas.run_report import StageStatus
+from schemas.common import GateSummary
+from schemas.run_report import Outcome, StageStatus
 from schemas.analysis_planning import ImplementationPlan
 from schemas.code_review import CodeReviewReport
 from schemas.common import MAX_AGENT_INPUT_CHARS, AgentStatus, StageInput
@@ -63,6 +64,9 @@ AGENTS: dict[str, Agent] = {
 # Stages that change the repository. They run only when the caller allows writing.
 WRITE_STAGES = {"development_testing", "integration_release"}
 
+# Stages that also receive the gates over all earlier reports (see common/gates.py).
+GATE_STAGES = {"integration_release"}
+
 
 @dataclass
 class StageOutcome:
@@ -76,12 +80,15 @@ class StageOutcome:
 class WorkflowResult(BaseModel):
     """What the orchestrator prints: a summary of the run report."""
     status: Literal["completed", "failed"]
+    outcome: Outcome | None = None   # ready, needs_attention, blocked or no_changes, when completed
+    pending: list[str] = []          # what a person still has to look at or do
     run_id: str
     scope: str
     repo: str                        # owner/repo
     branch: str | None = None        # the work branch, when the run had one
     results: dict[str, dict]         # stage name -> that agent's report (also for a failed or blocked stage)
     failed_stage: str | None = None
+    blocked_stage: str | None = None
     error: str | None = None
     report: str | None = None        # the folder the full run report was written to
 
@@ -124,8 +131,10 @@ def build_input(
     issue: int | None,
     previous_stage: str | None,
     previous: BaseModel | None,
+    gates: GateSummary | None = None,
 ) -> StageInput:
-    """What one stage receives. Only the report of the stage just before it is passed on."""
+    """What one stage receives. Only the report of the stage just before it is passed on;
+    a gate stage also receives the gates computed in code over all earlier reports."""
     return StageInput(
         request=request,
         repo=repo,
@@ -133,6 +142,7 @@ def build_input(
         issue=issue,
         previous_stage=previous_stage,
         previous_result=previous.model_dump(mode="json") if previous is not None else None,
+        gates=gates,
     )
 
 
@@ -176,15 +186,19 @@ async def run_pipeline(
             report.save(recorder.finish(steps, error="the run stopped unexpectedly; see the orchestrator log"))
             raise
     run = recorder.finish(steps)
+    run = recorder.assessed(*outcome.assess(run))
     folder = report.save(run)
     return WorkflowResult(
         status="completed" if run.status == "completed" else "failed",
+        outcome=run.outcome,
+        pending=run.pending,
         run_id=run.run_id,
         scope=run.scope or "",
         repo=run.repo or "",
         branch=run.branch,
         results={s.stage: s.report for s in run.stages if s.report is not None},
         failed_stage=run.failed_stage,
+        blocked_stage=run.blocked_stage,
         error=run.error,
         report=str(folder) if folder else None,
     )
@@ -224,22 +238,20 @@ async def _run(
         cards = await discover(http, names)       # 2. are those agents up?
         trace.record("agents_checked", agents=names)
         previous_stage, previous = None, None
+        reports: dict[str, dict] = {}             # every completed stage's report, for the gates
         for name in names:                        # 3. one stage after another
-            stage_input = build_input(request, repo, branch, issue, previous_stage, previous)
+            gates = outcome.gate_summary(reports) if name in GATE_STAGES else None
+            stage_input = build_input(request, repo, branch, issue, previous_stage, previous, gates)
             recorder.stage_started(
                 name,
                 received=stage_input.model_dump(mode="json", exclude={"previous_result"}, exclude_none=True),
                 received_report_of=previous_stage,
             )
-            outcome = await run_stage(http, name, cards[name], stage_input, recorder.run_id)
-            recorder.stage_finished(
-                name,
-                outcome.status,
-                outcome.report.model_dump(mode="json") if outcome.report is not None else None,
-                outcome.error,
-                outcome.steps,
-            )
-            if outcome.status != "completed":
-                log.error("stage %s %s: %s", name, outcome.status, outcome.error)
+            ended = await run_stage(http, name, cards[name], stage_input, recorder.run_id)
+            dumped = ended.report.model_dump(mode="json") if ended.report is not None else None
+            recorder.stage_finished(name, ended.status, dumped, ended.error, ended.steps)
+            if ended.status != "completed":
+                log.error("stage %s %s: %s", name, ended.status, ended.error)
                 return
-            previous_stage, previous = name, outcome.report
+            previous_stage, previous = name, ended.report
+            reports[name] = dumped

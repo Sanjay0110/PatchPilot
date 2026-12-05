@@ -1,7 +1,8 @@
 """Integration and release agent: the work.
 
   1. check the work branch really has changes
-  2. security gate, decided in code: any critical or high finding blocks the release
+  2. gates, decided in code (common/gates.py): a critical or high finding from code review or
+     security, or a BLOCKED review, blocks the release
   3. LLM call: write the pull request title and description
   4. open the pull request
 
@@ -10,42 +11,59 @@ The readiness verdict is set by this code from facts, not by the model.
 
 import json
 
-from pydantic import ValidationError
-
-from common import github, llm
+from common import gates, github, llm, trace
 from common.stage import DATA_RULE, parse_input
-from schemas.common import AgentStatus, Severity, StageInput
+from schemas.common import AgentStatus, GateSummary, StageInput
 from schemas.integration_release import (
-    CheckResult,
     IntegrationReleaseReport,
     PullRequest,
     ReleaseDraft,
     ReleaseReadiness,
 )
-from schemas.security import SecurityAssessment
 
 from .prompts import SYSTEM_PROMPT
 
 PR_RULE = """Write only the pull request title, its description, and a short integration summary.
 Describe what the diff really changes. Do not claim that tests or CI passed."""
 
-BLOCKING = (Severity.CRITICAL, Severity.HIGH)
+
+def diff_stat(diff: str) -> list[dict]:
+    """Per changed file: lines added and removed."""
+    stats: list[dict] = []
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            stats.append({"file": line.split(" b/", 1)[-1], "added": 0, "removed": 0})
+        elif stats and line.startswith("+") and not line.startswith("+++"):
+            stats[-1]["added"] += 1
+        elif stats and line.startswith("-") and not line.startswith("---"):
+            stats[-1]["removed"] += 1
+    return stats
 
 
-def security_gate(stage_input: StageInput) -> CheckResult:
-    """Pass or fail from the security report. The report came from another agent, so check it."""
-    if stage_input.previous_stage != "security":
-        return CheckResult(name="security", status="not_available", details="No security report reached this stage.")
-    try:
-        report = SecurityAssessment.model_validate(stage_input.previous_result)
-    except ValidationError:
-        return CheckResult(name="security", status="not_available", details="The security report could not be read.")
-    blocking = [f for f in report.findings if f.severity in BLOCKING]
-    if blocking:
-        return CheckResult(name="security", status="failed", details=f"{len(blocking)} critical or high finding(s)")
-    return CheckResult(
-        name="security", status="passed", details=f"{len(report.findings)} finding(s), none critical or high"
-    )
+def pr_material(request: str, repo: str, diff: str, system: str) -> dict:
+    """What the model needs to describe the change. The whole diff when it fits; otherwise the
+    changed files with line counts. This stage only writes the pull request text: the review
+    and security stages have already examined every line, and the pull request shows them all."""
+    material = {"request": request, "repository": repo, "diff": diff}
+    if llm.prompt_chars(system, json.dumps(material), ReleaseDraft) <= llm.prompt_limit_chars():
+        return material
+    stat = diff_stat(diff)
+    trace.record("pr_material", diff_chars=len(diff), described_from="changed files with line counts", files=len(stat))
+    return {
+        "request": request,
+        "repository": repo,
+        "note": "The diff is too large to include. Describe the change from the changed files and line counts.",
+        "changed_files": stat,
+    }
+
+
+def gate_summary(stage_input: StageInput) -> GateSummary:
+    """The orchestrator passes the gates over all earlier reports. Without them, fall back to
+    the security report, when that is the report this stage received."""
+    if stage_input.gates is not None:
+        return stage_input.gates
+    security = stage_input.previous_result if stage_input.previous_stage == "security" else None
+    return gates.evaluate(security=security)
 
 
 async def run(task: str) -> IntegrationReleaseReport:
@@ -57,19 +75,16 @@ async def run(task: str) -> IntegrationReleaseReport:
 
     base = await github.get_default_branch(repo)
     diff = await github.get_diff(repo, base, branch)
-    gate = security_gate(stage_input)
+    summary = gate_summary(stage_input)
+    review_gate, security_gate = gates.check(summary, "code review"), gates.check(summary, "security")
     facts = dict(
         status=AgentStatus.COMPLETED,
         repository=repo,
         source_branch=branch,
         target_branch=base,
         changeset_valid=bool(diff.strip()),
-        review_gate=CheckResult(
-            name="code review",
-            status="not_available",
-            details="This stage receives only the report of the stage before it.",
-        ),
-        security_gate=gate,
+        review_gate=review_gate,
+        security_gate=security_gate,
         limitations=["CI results were not read.", "Tests were not run by PatchPilot."],
     )
 
@@ -80,18 +95,21 @@ async def run(task: str) -> IntegrationReleaseReport:
             readiness=ReleaseReadiness.NOT_READY,
             readiness_reasons=["The work branch has no changes."],
         )
-    if gate.status == "failed":
+    if not summary.passed:
+        failed = [c for c in summary.checks if c.status == "failed"]
         return IntegrationReleaseReport(
-            **facts,
-            integration_summary="The security gate failed, so no pull request was opened.",
+            **{**facts, "status": AgentStatus.BLOCKED},
+            integration_summary="A gate failed, so no pull request was opened.",
             readiness=ReleaseReadiness.BLOCKED,
-            readiness_reasons=[gate.details or "security gate failed"],
-            pending_actions=["Fix the critical and high security findings, then run again."],
+            readiness_reasons=[f"{c.name}: {c.details}" for c in failed],
+            pending_actions=[f"Fix {gates.describe(f)}" for f in summary.blocking]
+            or ["Fix what the failed gate reports, then run again."],
         )
 
-    material = {"request": stage_input.request, "repository": repo, "diff": diff}
+    system = f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{PR_RULE}"
+    material = pr_material(stage_input.request, repo, diff, system)
     draft = await llm.call_llm(
-        f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{PR_RULE}", json.dumps(material), ReleaseDraft
+        system, json.dumps(material), ReleaseDraft
     )
     title = draft.pr_title.strip()[:200] or f"PatchPilot: {branch}"
     pr = await github.open_pull_request(
@@ -104,6 +122,7 @@ async def run(task: str) -> IntegrationReleaseReport:
         git_operations=[f"{opened} pull request #{pr['number']} from {branch} into {base}"],
         pull_request=PullRequest(created=pr["created"], number=pr["number"], url=pr["url"], title=title),
         readiness=ReleaseReadiness.READY_WITH_WARNINGS,
-        readiness_reasons=["A pull request is open.", "Tests and CI were not checked."],
+        readiness_reasons=["A pull request is open.", "Tests and CI were not checked."]
+        + [f"{c.name}: {c.details}" for c in summary.checks if c.status == "warning"],
         pending_actions=["Review the pull request.", "Check CI on the pull request before merging."],
     )

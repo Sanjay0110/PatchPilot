@@ -10,6 +10,8 @@ Options:
 
 Every run writes a report to runs/<started>-<run id>/ (report.md to read, report.json in full),
 also when it fails. See orchestrator/report.py.
+
+Exit codes: 0 ready; 2 blocked, no changes, or needs attention (see `pending`); 1 failed or error.
 """
 
 import argparse
@@ -57,4 +59,8 @@ if __name__ == "__main__":
         sys.exit(1)
 
     print(result.model_dump_json(indent=2))
-    sys.exit(0 if result.status == "completed" else 1)
+    # 0: ready. 2: finished, but blocked, without changes, or with items for a person.
+    # 1: a stage failed, or the run could not start.
+    if result.status != "completed":
+        sys.exit(1)
+    sys.exit(0 if result.outcome == "ready" else 2)
