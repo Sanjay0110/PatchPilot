@@ -24,6 +24,7 @@ Outcome = Literal["ready", "needs_attention", "blocked", "no_changes"]
 class StageRecord(BaseModel):
     """One stage of the run."""
     stage: str
+    round: int = 0                      # 0: the first pass; 1, 2: rework rounds
     status: StageStatus = "not_run"
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -57,7 +58,8 @@ class RunReport(BaseModel):
     allow_write: bool = False
 
     stages: list[StageRecord] = Field(default_factory=list)
-    gates: GateSummary | None = None    # the gates over the review and security reports, when there were any
+    gates: GateSummary | None = None    # the gates over the review and security findings, when there were any
+    rework_rounds: int = 0              # rework rounds used (see orchestrator/scope.py REWORK)
     failed_stage: str | None = None
     blocked_stage: str | None = None
     error: str | None = None

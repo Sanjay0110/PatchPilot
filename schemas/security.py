@@ -2,6 +2,7 @@
 from pydantic import BaseModel, Field
 from schemas.common import (
     AgentStatus,
+    EarlierFindingStatus,
     Finding,
     ValidationStatus,
 )
@@ -17,7 +18,8 @@ class SecurityAssessment(BaseModel):
     assessment_scope: str
     summary: str
     overall_risk: str
-    findings: list[SecurityFinding] = Field(default_factory=list)
+    findings: list[SecurityFinding] = Field(default_factory=list)  # in a re-check: new problems only
+    earlier_findings_status: list[EarlierFindingStatus] = Field(default_factory=list)  # in a re-check only
     dependency_assessment: list[str] = Field(default_factory=list)
     secret_assessment: list[str] = Field(default_factory=list)
     configuration_assessment: list[str] = Field(default_factory=list)

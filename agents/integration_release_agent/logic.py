@@ -4,7 +4,8 @@
   2. gates, decided in code (common/gates.py): a critical or high finding from code review or
      security, or a BLOCKED review, blocks the release
   3. LLM call: write the pull request title and description
-  4. open the pull request
+  4. open the pull request; open findings that did not block, and those fixed during rework,
+     are added to its description by code
 
 The readiness verdict is set by this code from facts, not by the model.
 """
@@ -112,9 +113,9 @@ async def run(task: str) -> IntegrationReleaseReport:
         system, json.dumps(material), ReleaseDraft
     )
     title = draft.pr_title.strip()[:200] or f"PatchPilot: {branch}"
-    pr = await github.open_pull_request(
-        repo, branch, base, title, draft.pr_description[: github.MAX_TEXT_CHARS]
-    )
+    findings_note = findings_section(summary)
+    description = draft.pr_description[: github.MAX_TEXT_CHARS - len(findings_note)] + findings_note
+    pr = await github.open_pull_request(repo, branch, base, title, description)
     opened = "opened" if pr["created"] else "found the already open"
     return IntegrationReleaseReport(
         **facts,
@@ -123,6 +124,25 @@ async def run(task: str) -> IntegrationReleaseReport:
         pull_request=PullRequest(created=pr["created"], number=pr["number"], url=pr["url"], title=title),
         readiness=ReleaseReadiness.READY_WITH_WARNINGS,
         readiness_reasons=["A pull request is open.", "Tests and CI were not checked."]
-        + [f"{c.name}: {c.details}" for c in summary.checks if c.status == "warning"],
-        pending_actions=["Review the pull request.", "Check CI on the pull request before merging."],
+        + [f"{c.name}: {c.details}" for c in summary.checks if c.status == "warning"]
+        + ([f"{len(summary.open)} open finding(s), none blocking, are listed on the pull request."] if summary.open else []),
+        pending_actions=["Review the pull request.", "Check CI on the pull request before merging."]
+        + ([f"Look at {gates.describe(f)}" for f in summary.open]),
     )
+
+
+def findings_section(summary: GateSummary) -> str:
+    """Markdown added to the pull request description by code, so the model cannot leave it out:
+    the open findings that did not block, and the ones fixed during rework."""
+    parts = []
+    if summary.open:
+        parts.append("### Open findings (not blocking)\n\nReviewed by PatchPilot; please look at these before merging.\n\n"
+                     + "\n".join(f"- {_md(gates.describe(f))}" for f in summary.open))
+    if summary.resolved:
+        parts.append("### Fixed during review rounds\n\n" + "\n".join(f"- {_md(gates.describe(f))}" for f in summary.resolved))
+    return ("\n\n---\n\n" + "\n\n".join(parts)) if parts else ""
+
+
+def _md(text: str) -> str:
+    """Finding text comes from the model: keep it on one line and render it as plain text."""
+    return "`" + " ".join(text.split()).replace("`", "'")[:300] + "`"

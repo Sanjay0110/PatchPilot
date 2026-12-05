@@ -1,7 +1,7 @@
 
 from enum import StrEnum
 from pydantic import BaseModel, Field
-from schemas.common import AgentStatus, Finding
+from schemas.common import AgentStatus, EarlierFindingStatus, Finding
 
 
 class ReviewDecision(StrEnum):
@@ -16,7 +16,8 @@ class CodeReviewReport(BaseModel):
     review_scope: str
     summary: str
     decision: ReviewDecision
-    findings: list[Finding] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)   # in a re-check: new problems only
+    earlier_findings_status: list[EarlierFindingStatus] = Field(default_factory=list)  # in a re-check only
     observations: list[str] = Field(default_factory=list)
     coverage_gaps: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)

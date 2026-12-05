@@ -5,6 +5,8 @@
      parts, and the part reports are merged (see common/stage.py). Nothing is left out.
 
 The earlier code review report is passed on in short form (see earlier_report()).
+In a rework round it re-checks: each earlier finding is reported resolved or still open, and
+only new problems are listed as findings (see common/gates.py).
 """
 
 import json
@@ -16,9 +18,11 @@ from common.stage import (
     DATA_RULE,
     merged_findings,
     merged_texts,
+    merged_verdicts,
     parse_input,
     parts_limitation,
     parts_summary,
+    recheck_material,
     review_in_parts,
     worst_status,
 )
@@ -44,6 +48,7 @@ def merge(reports: list[SecurityAssessment]) -> SecurityAssessment:
         summary=parts_summary([r.summary for r in reports]),
         overall_risk=max((r.overall_risk for r in reports), key=_risk_rank),
         findings=merged_findings(reports),
+        earlier_findings_status=merged_verdicts(reports),
         dependency_assessment=merged_texts(*(r.dependency_assessment for r in reports)),
         secret_assessment=merged_texts(*(r.secret_assessment for r in reports)),
         configuration_assessment=merged_texts(*(r.configuration_assessment for r in reports)),
@@ -75,10 +80,12 @@ def earlier_report(previous_stage: str | None, previous_result: dict | None) -> 
 
 async def run(task: str) -> SecurityAssessment:
     stage_input = parse_input(task)
+    recheck, rule = recheck_material(stage_input.earlier_findings)
     base = {
         "request": stage_input.request,
         "repository": stage_input.repo,
         "previous_stage": stage_input.previous_stage,
         "previous_report": earlier_report(stage_input.previous_stage, stage_input.previous_result),
+        **recheck,
     }
-    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}", SecurityAssessment, merge)
+    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}{rule}", SecurityAssessment, merge)

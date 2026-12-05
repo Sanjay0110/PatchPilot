@@ -1,38 +1,41 @@
 """What a finished run means, and what is left for a person to do.
 
-  gate_summary()  the gates over the review and security reports the run produced
+  gate_summary()  the gates over the review and security findings the run produced
   assess()        the run's outcome and its pending list
 
 Kept apart from report.py, which only records and writes, and from workflows.py, which only
-runs stages. The rules about what counts as pending live here.
+runs stages. The rules about what counts as pending live here; the gate rules in common/gates.py.
 """
 
 from common import gates
-from schemas.common import GateSummary
+from schemas.common import GateFinding, GateSummary
 from schemas.run_report import Outcome, RunReport
 
 
-def gate_summary(reports: dict[str, dict]) -> GateSummary | None:
-    """The gates, when the run has a code review or security report. Otherwise None."""
+def gate_summary(reports: dict[str, dict], findings: dict[str, list[GateFinding]] | None = None) -> GateSummary | None:
+    """The gates, when the run has a code review or security report. Otherwise None.
+    `findings` is the record kept across rework rounds; without it the reports are read as one round."""
     if "code_review" not in reports and "security" not in reports:
         return None
-    return gates.evaluate(review=reports.get("code_review"), security=reports.get("security"))
+    return gates.evaluate(review=reports.get("code_review"), security=reports.get("security"), findings=findings)
 
 
-def _reports(run: RunReport) -> dict[str, dict]:
+def _latest_reports(run: RunReport) -> dict[str, dict]:
+    """Each stage's latest report (stages are recorded in the order they ran)."""
     return {s.stage: s.report for s in run.stages if s.report is not None}
 
 
 def assess(run: RunReport) -> tuple[Outcome | None, list[str], GateSummary | None]:
     """Outcome, pending items and gates. A run that failed or errored has no outcome."""
-    reports = _reports(run)
-    summary = gate_summary(reports)
+    reports = _latest_reports(run)
+    summary = run.gates or gate_summary(reports)
     if run.status != "completed":
         return None, [], summary
 
     pending: list[str] = []
     if summary is not None:
-        pending += [gates.describe(f) for f in summary.blocking]
+        pending += [gates.describe(f) + " (blocking)" for f in summary.blocking]
+        pending += [gates.describe(f) for f in summary.open]
         pending += [f"[{c.name}] {c.details}" for c in summary.checks if c.status == "warning"]
     development = reports.get("development_testing") or {}
     pending += [f"[development_testing] {item}" for item in development.get("unresolved_items", [])]

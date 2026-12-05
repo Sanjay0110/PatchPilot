@@ -61,11 +61,19 @@ class RunRecorder:
         self.report.repo, self.report.scope, self.report.branch = repo, scope, branch
         self.report.stages = [StageRecord(stage=name) for name in stages]
 
-    def _stage(self, name: str) -> StageRecord:
-        return next(s for s in self.report.stages if s.stage == name)
+    def _stage(self, name: str, round_number: int) -> StageRecord:
+        """The record of this stage in this round. A rework round adds new records, placed before
+        the stages that have not run yet, so the report reads in the order things happened."""
+        for stage in self.report.stages:
+            if stage.stage == name and stage.round == round_number:
+                return stage
+        record = StageRecord(stage=name, round=round_number)
+        waiting = next((i for i, s in enumerate(self.report.stages) if s.status == "not_run" and s.started_at is None), None)
+        self.report.stages.insert(len(self.report.stages) if waiting is None else waiting, record)
+        return record
 
-    def stage_started(self, name: str, received: dict, received_report_of: str | None) -> None:
-        stage = self._stage(name)
+    def stage_started(self, name: str, received: dict, received_report_of: str | None, round_number: int = 0) -> None:
+        stage = self._stage(name, round_number)
         stage.started_at, stage.received, stage.received_report_of = _now(), received, received_report_of
 
     def stage_finished(
@@ -75,8 +83,9 @@ class RunRecorder:
         report: dict | None,
         error: str | None,
         steps: list[dict],
+        round_number: int = 0,
     ) -> None:
-        stage = self._stage(name)
+        stage = self._stage(name, round_number)
         stage.finished_at = _now()
         stage.seconds = _seconds(stage.started_at, stage.finished_at)
         stage.status, stage.report, stage.error, stage.steps = status, report, error, steps
@@ -98,6 +107,15 @@ class RunRecorder:
         else:
             report.status = "completed"
         return report
+
+    def gated(self, summary):
+        """Keep the latest gate result (it reflects the findings across rework rounds)."""
+        if summary is not None:
+            self.report.gates = summary
+        return summary
+
+    def rework_round(self, round_number: int) -> None:
+        self.report.rework_rounds = round_number
 
     def assessed(self, outcome, pending: list[str], gates) -> RunReport:
         """Add what the run means (see orchestrator/outcome.py)."""
@@ -217,6 +235,10 @@ def _steps_block(steps: list[dict]) -> str:
     return _fence("\n".join(lines))
 
 
+def _label(stage: StageRecord) -> str:
+    return f"{stage.stage} (rework round {stage.round})" if stage.round else stage.stage
+
+
 def render_markdown(report: RunReport) -> str:
     out = [f"# PatchPilot run {report.run_id}", ""]
     rows = [
@@ -230,6 +252,8 @@ def render_markdown(report: RunReport) -> str:
         ("Started", _time(report.started_at)),
         ("Duration", _duration(report.seconds)),
     ]
+    if report.rework_rounds:
+        rows.append(("Rework rounds", report.rework_rounds))
     if report.error:
         rows.append(("Stopped", f"{report.failed_stage or 'before the stages'}: {report.error}"))
     if report.blocked_stage:
@@ -244,12 +268,15 @@ def render_markdown(report: RunReport) -> str:
                 "| Gate | Status | Details |", "|---|---|---|"]
         out += [f"| {_cell(c.name)} | {_cell(c.status)} | {_cell(c.details)} |" for c in report.gates.checks]
         out.append("")
+        if report.gates.resolved:
+            fixed = "\n".join(f"- [{f.stage}] {f.severity.value}: {f.title}" for f in report.gates.resolved)
+            out += ["**Fixed during rework**", "", _fence(fixed), ""]
 
     if report.stages:
         out += ["## Stages", "", "| # | Stage | Status | Time | Received report of | Outcome |", "|---|---|---|---|---|---|"]
         for i, s in enumerate(report.stages, 1):
             out.append(
-                f"| {i} | {s.stage} | {s.status} | {_duration(s.seconds)} | "
+                f"| {i} | {_label(s)} | {s.status} | {_duration(s.seconds)} | "
                 f"{_cell(s.received_report_of or 'none')} | {_cell(_headline(s.report))} |"
             )
         out.append("")
@@ -257,7 +284,7 @@ def render_markdown(report: RunReport) -> str:
     out += ["## Orchestrator", "", _steps_block(report.orchestrator_steps), ""]
 
     for i, s in enumerate(report.stages, 1):
-        out += [f"## {i}. {s.stage} ({s.status})", ""]
+        out += [f"## {i}. {_label(s)} ({s.status})", ""]
         if s.status == "not_run":
             out += ["Not run, because an earlier stage did not complete.", ""]
             continue

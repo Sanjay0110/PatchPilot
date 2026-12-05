@@ -8,6 +8,12 @@ Each stage receives the request, the repository, the work branch, and the report
 the stage just before it.
 A stage that fails stops the run. The result says which stage failed and why.
 Retries are not done here: each LLM call retries itself (see common/llm.py).
+
+Rework loop: a scope with a rule in REWORK (orchestrator/scope.py) checks the gates after its
+last check stage. If they fail and rounds are left, development gets every open finding (the
+blocking ones first) and the check stages run again, re-checking their earlier findings. When
+the rounds are used up, the release stage opens a pull request only if nothing blocks; open
+findings that do not block are listed on it. See common/gates.py for the rules.
 """
 
 import asyncio
@@ -21,19 +27,25 @@ import httpx
 from a2a.types import AgentCard
 from pydantic import BaseModel
 
-from common import trace
+from common import gates, trace
 from common.github import GitHubError, check_branch, parse_repo
 from common.config import plain_http_allowed
 from orchestrator import outcome, report
 from orchestrator.client import AgentError, ask_agent, fetch_card, open_http
 from orchestrator.report import RunRecorder
-from orchestrator.scope import STAGES, Scope, choose_scope
-from schemas.common import GateSummary
-from schemas.run_report import Outcome, StageStatus
+from orchestrator.scope import REWORK, STAGES, Scope, choose_scope, max_rework_rounds
 from schemas.analysis_planning import ImplementationPlan
 from schemas.code_review import CodeReviewReport
-from schemas.common import MAX_AGENT_INPUT_CHARS, AgentStatus, StageInput
+from schemas.common import (
+    MAX_AGENT_INPUT_CHARS,
+    AgentStatus,
+    GateFinding,
+    GateSummary,
+    ReworkRequest,
+    StageInput,
+)
 from schemas.development_testing import DevelopmentResult
+from schemas.run_report import Outcome, StageStatus
 from schemas.integration_release import IntegrationReleaseReport
 from schemas.security import SecurityAssessment
 
@@ -89,6 +101,7 @@ class WorkflowResult(BaseModel):
     results: dict[str, dict]         # stage name -> that agent's report (also for a failed or blocked stage)
     failed_stage: str | None = None
     blocked_stage: str | None = None
+    rework_rounds: int = 0           # rework rounds used
     error: str | None = None
     report: str | None = None        # the folder the full run report was written to
 
@@ -132,9 +145,12 @@ def build_input(
     previous_stage: str | None,
     previous: BaseModel | None,
     gates: GateSummary | None = None,
+    rework: ReworkRequest | None = None,
+    earlier_findings: list[GateFinding] | None = None,
 ) -> StageInput:
-    """What one stage receives. Only the report of the stage just before it is passed on;
-    a gate stage also receives the gates computed in code over all earlier reports."""
+    """What one stage receives. Only the report of the stage just before it is passed on.
+    The release stage also receives the gates; in a rework round development receives the
+    findings to fix, and review and security their earlier open findings to re-check."""
     return StageInput(
         request=request,
         repo=repo,
@@ -143,6 +159,8 @@ def build_input(
         previous_stage=previous_stage,
         previous_result=previous.model_dump(mode="json") if previous is not None else None,
         gates=gates,
+        rework=rework,
+        earlier_findings=earlier_findings,
     )
 
 
@@ -173,12 +191,18 @@ async def run_pipeline(
     branch: str | None = None,
     issue: int | None = None,
     allow_write: bool = False,
+    max_rework: int | None = None,
 ) -> WorkflowResult:
-    """Run the pipeline and write the run report, also when the run fails or cannot start."""
+    """Run the pipeline and write the run report, also when the run fails or cannot start.
+
+    `max_rework` limits rework rounds; None uses REWORK_MAX_ROUNDS (default 2), 0 turns them off.
+    """
+    if max_rework is not None and max_rework < 0:
+        raise ValueError("--max-rework must be 0 or more")
     recorder = RunRecorder(request, repo_link, branch, issue, allow_write)
     with trace.collect(recorder.run_id) as steps:
         try:
-            await _run(recorder, request, repo_link, forced, branch, issue, allow_write)
+            await _run(recorder, request, repo_link, forced, branch, issue, allow_write, max_rework)
         except (ValueError, RuntimeError) as err:   # bad request, missing setting, agent down
             report.save(recorder.finish(steps, error=str(err)))
             raise
@@ -199,6 +223,7 @@ async def run_pipeline(
         results={s.stage: s.report for s in run.stages if s.report is not None},
         failed_stage=run.failed_stage,
         blocked_stage=run.blocked_stage,
+        rework_rounds=run.rework_rounds,
         error=run.error,
         report=str(folder) if folder else None,
     )
@@ -212,6 +237,7 @@ async def _run(
     branch: str | None,
     issue: int | None,
     allow_write: bool,
+    max_rework: int | None,
 ) -> None:
     """The stages themselves. Everything that happens is written into `recorder`."""
     request = check_request(request)
@@ -234,24 +260,62 @@ async def _run(
         branch = branch or new_branch_name(recorder.run_id)
     recorder.planned(repo, scope.value, names, branch)
 
+    rule = REWORK.get(scope)
+    rounds_allowed = max_rework if max_rework is not None else max_rework_rounds()
+
     async with open_http() as http:
         cards = await discover(http, names)       # 2. are those agents up?
         trace.record("agents_checked", agents=names)
         previous_stage, previous = None, None
-        reports: dict[str, dict] = {}             # every completed stage's report, for the gates
-        for name in names:                        # 3. one stage after another
-            gates = outcome.gate_summary(reports) if name in GATE_STAGES else None
-            stage_input = build_input(request, repo, branch, issue, previous_stage, previous, gates)
+        reports: dict[str, dict] = {}             # each stage's latest report
+        findings: dict[str, list[GateFinding]] = {}  # the gates' record of findings across rounds
+        changed: list[str] = []                   # files development wrote, over all rounds
+        round_number, rework = 0, None
+        position = 0
+        while position < len(names):              # 3. one stage after another, looping back on rework
+            name = names[position]
+            stage_input = build_input(
+                request, repo, branch, issue, previous_stage, previous,
+                gates=recorder.gated(outcome.gate_summary(reports, findings)) if name in GATE_STAGES else None,
+                rework=rework if rule and name == rule.back_to else None,
+                earlier_findings=[f for f in findings.get(name, []) if f.status == "open"]
+                if round_number and rule and name in rule.checks else None,
+            )
             recorder.stage_started(
                 name,
                 received=stage_input.model_dump(mode="json", exclude={"previous_result"}, exclude_none=True),
                 received_report_of=previous_stage,
+                round_number=round_number,
             )
             ended = await run_stage(http, name, cards[name], stage_input, recorder.run_id)
             dumped = ended.report.model_dump(mode="json") if ended.report is not None else None
-            recorder.stage_finished(name, ended.status, dumped, ended.error, ended.steps)
+            recorder.stage_finished(name, ended.status, dumped, ended.error, ended.steps, round_number=round_number)
             if ended.status != "completed":
                 log.error("stage %s %s: %s", name, ended.status, ended.error)
                 return
             previous_stage, previous = name, ended.report
             reports[name] = dumped
+            if name in gates.REPORT_TYPES:
+                findings[name] = gates.track(name, dumped, findings.get(name, []), round_number)
+            if isinstance(ended.report, DevelopmentResult):
+                changed += [p for p in ended.report.files_created + ended.report.files_modified if p not in changed]
+
+            # 4. After the last check of a round: if the gates fail and rounds are left, go back and fix.
+            if rule and name == rule.checks[-1]:
+                summary = recorder.gated(outcome.gate_summary(reports, findings))
+                if not summary.passed and round_number < rounds_allowed:
+                    round_number += 1
+                    rework = ReworkRequest(
+                        round=round_number,
+                        max_rounds=rounds_allowed,
+                        findings=gates.prioritized(summary.blocking + summary.open),  # every open finding
+                        plan=reports.get("analysis_planning"),
+                        changed_files=changed,
+                    )
+                    log.info("gates failed: rework round %d of %d", round_number, rounds_allowed)
+                    trace.record("rework_round", round=round_number, of=rounds_allowed,
+                                 blocking=len(summary.blocking), open_not_blocking=len(summary.open))
+                    recorder.rework_round(round_number)
+                    position = names.index(rule.back_to)
+                    continue
+            position += 1

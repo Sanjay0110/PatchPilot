@@ -1,6 +1,7 @@
 """The contract between agents and orchestrator: the shapes of the data they exchange."""
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -59,20 +60,48 @@ class CheckResult(BaseModel):
     details: str | None = None
 
 
-class BlockingFinding(BaseModel):
-    """A finding that blocks the pull request, and where it came from."""
+class GateFinding(BaseModel):
+    """One finding as the gates track it across rework rounds (common/gates.py).
+
+    `id` is unique within the run, e.g. "R0-security-F1" (round, stage, the model's id).
+    `blocking` is fixed when the finding first appears: in the first round any critical or high
+    finding blocks; in a rework round only a new critical one does.
+    """
+    id: str
     stage: str
     severity: Severity
     title: str
     file: str | None = None
     line: int | None = None
+    description: str | None = None
+    recommendation: str | None = None
+    blocking: bool = False
+    status: Literal["open", "resolved"] = "open"
 
 
 class GateSummary(BaseModel):
     """The gates, decided in code from the review and security reports (common/gates.py)."""
     passed: bool
     checks: list[CheckResult] = Field(default_factory=list)
-    blocking: list[BlockingFinding] = Field(default_factory=list)
+    blocking: list[GateFinding] = Field(default_factory=list)   # open and blocking: no pull request
+    open: list[GateFinding] = Field(default_factory=list)       # open, not blocking: listed on the pull request
+    resolved: list[GateFinding] = Field(default_factory=list)   # fixed in a rework round
+
+
+class EarlierFindingStatus(BaseModel):
+    """A re-check's verdict on one finding from the round before."""
+    id: str
+    status: Literal["resolved", "still_open"]
+    note: str | None = None
+
+
+class ReworkRequest(BaseModel):
+    """What development receives in a rework round: what to fix, and where it worked before."""
+    round: int
+    max_rounds: int
+    findings: list[GateFinding]            # every open finding, most severe first; blocking ones must be fixed
+    plan: dict | None = None               # the plan from the first round
+    changed_files: list[str] = Field(default_factory=list)  # files development wrote in earlier rounds
 
 
 class StageInput(BaseModel):
@@ -84,3 +113,5 @@ class StageInput(BaseModel):
     previous_stage: str | None = None
     previous_result: dict | None = None   # the report of the stage just before this one
     gates: GateSummary | None = None      # for the release stage: the gates over all earlier reports
+    rework: ReworkRequest | None = None   # for development in a rework round
+    earlier_findings: list[GateFinding] | None = None  # for review and security in a rework round: their open findings

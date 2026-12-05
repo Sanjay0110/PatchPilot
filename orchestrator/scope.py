@@ -2,10 +2,13 @@
 
 The orchestrator supports a fixed set of scopes. Each scope is an ordered list of
 stages. One small LLM call picks the scope; code decides everything after that.
+A scope may also have a rework rule (REWORK): when the gates fail, go back and fix.
 """
 
 import json
 import logging
+import os
+from dataclasses import dataclass
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
@@ -42,6 +45,31 @@ STAGES: dict[Scope, list[str]] = {
     Scope.SECURITY: ["security"],
     Scope.REVIEW_AND_SECURITY: ["code_review", "security"],
 }
+
+@dataclass(frozen=True)
+class ReworkRule:
+    """When the gates fail after `checks` have run, go back to `back_to` and run the checks again."""
+    checks: tuple[str, ...]   # the stages whose reports feed the gates, in pipeline order
+    back_to: str              # the stage that fixes the findings
+
+
+# Scopes with a rework loop. The orchestrator's runner has no stage names built in.
+REWORK: dict[Scope, ReworkRule] = {
+    Scope.FULL: ReworkRule(checks=("code_review", "security"), back_to="development_testing"),
+}
+
+DEFAULT_REWORK_ROUNDS = 2
+
+
+def max_rework_rounds() -> int:
+    """REWORK_MAX_ROUNDS from the environment (default 2); 0 turns the loop off."""
+    value = os.environ.get("REWORK_MAX_ROUNDS", "").strip()
+    if not value:
+        return DEFAULT_REWORK_ROUNDS
+    if not value.isdigit():
+        raise ValueError("REWORK_MAX_ROUNDS must be a whole number, 0 or more")
+    return int(value)
+
 
 SCOPE_PROMPT = """You classify a software-engineering request into exactly one scope.
 

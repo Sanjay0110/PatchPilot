@@ -7,6 +7,7 @@ Options:
   --branch NAME    the branch to review, or the work branch to write to
   --issue N        an issue number the request is about
   --allow-write    let the run change the repository (commit to a work branch, open a pull request)
+  --max-rework N   most rework rounds when review or security block (default 2; 0 turns it off)
 
 Every run writes a report to runs/<started>-<run id>/ (report.md to read, report.json in full),
 also when it fails. See orchestrator/report.py.
@@ -37,6 +38,11 @@ if __name__ == "__main__":
     parser.add_argument("--branch", help="the branch to review, or the work branch to write to")
     parser.add_argument("--issue", type=int, help="an issue number the request is about")
     parser.add_argument("--allow-write", action="store_true", help="let the run change the repository")
+    parser.add_argument(
+        "--max-rework",
+        type=int,
+        help="most rework rounds when review or security block (default: REWORK_MAX_ROUNDS, or 2; 0 turns it off)",
+    )
     args = parser.parse_args()
 
     trace.setup_logging()
@@ -49,6 +55,7 @@ if __name__ == "__main__":
                 branch=args.branch,
                 issue=args.issue,
                 allow_write=args.allow_write,
+                max_rework=args.max_rework,
             )
         )
     except (ValueError, RuntimeError) as err:  # bad request, missing setting, agent down
