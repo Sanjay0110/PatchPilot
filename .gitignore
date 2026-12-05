@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+GIT_PLAN.md
+PROJECT_PLAN.md
+runs/
+docs/
