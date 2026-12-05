@@ -1,0 +1,101 @@
+# PatchPilot: five agents and the orchestrator, each in its own container.
+#
+#   docker compose up -d --build        build the image and start the five agents
+#   docker compose run --rm orchestrator --repo https://github.com/owner/repo "your request"
+#   docker compose logs -f security     watch one agent's log
+#   docker compose ps                   see what is running
+#   docker compose down                 stop and remove the containers
+#
+# The agents run all the time. The orchestrator runs once per request and then exits.
+
+# Settings every container shares.
+x-service: &service
+  build: .
+  image: patchpilot:local
+  env_file: .env                  # secrets and model settings; never copied into the image
+  networks: [patchpilot]
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # lets a container reach a model running on your machine
+  read_only: true                 # the container cannot change its own files
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+# Containers talk to each other by service name over plain http. That traffic stays
+# inside the private network below, so these names are trusted for plain http.
+x-trusted: &trusted
+  # The last part adds any hosts listed as TRUSTED_HTTP_HOSTS in .env, for example a
+  # model server on another machine in your network.
+  TRUSTED_HTTP_HOSTS: "analysis-planning,development-testing,code-review,security,integration-release,host.docker.internal,${TRUSTED_HTTP_HOSTS:-}"
+
+services:
+  analysis-planning:
+    <<: *service
+    restart: unless-stopped
+    command: ["python", "-m", "agents.analysis_planning_agent"]
+    environment:
+      <<: *trusted
+      HOST: 0.0.0.0                                   # listen for other containers
+      PUBLIC_URL: http://analysis-planning:9101       # the address written on this agent's card
+
+  development-testing:
+    <<: *service
+    restart: unless-stopped
+    command: ["python", "-m", "agents.development_testing_agent"]
+    environment:
+      <<: *trusted
+      HOST: 0.0.0.0
+      PUBLIC_URL: http://development-testing:9102
+
+  code-review:
+    <<: *service
+    restart: unless-stopped
+    command: ["python", "-m", "agents.code_review_agent"]
+    environment:
+      <<: *trusted
+      HOST: 0.0.0.0
+      PUBLIC_URL: http://code-review:9103
+
+  security:
+    <<: *service
+    restart: unless-stopped
+    command: ["python", "-m", "agents.security_agent"]
+    environment:
+      <<: *trusted
+      HOST: 0.0.0.0
+      PUBLIC_URL: http://security:9104
+
+  integration-release:
+    <<: *service
+    restart: unless-stopped
+    command: ["python", "-m", "agents.integration_release_agent"]
+    environment:
+      <<: *trusted
+      HOST: 0.0.0.0
+      PUBLIC_URL: http://integration-release:9105
+
+  orchestrator:
+    <<: *service
+    profiles: ["run"]             # not started by `up`; started per request with `run`
+    entrypoint: ["python", "-m", "orchestrator"]
+    volumes:
+      - ./runs:/app/runs          # run reports land in the project's runs/ folder
+    depends_on:
+      - analysis-planning
+      - development-testing
+      - code-review
+      - security
+      - integration-release
+    environment:
+      <<: *trusted
+      ANALYSIS_PLANNING_AGENT_URL: http://analysis-planning:9101
+      DEVELOPMENT_TESTING_AGENT_URL: http://development-testing:9102
+      CODE_REVIEW_AGENT_URL: http://code-review:9103
+      SECURITY_AGENT_URL: http://security:9104
+      INTEGRATION_RELEASE_AGENT_URL: http://integration-release:9105
+      GITHUB_TOKEN: ""            # the orchestrator never calls GitHub, so it gets no token
+
+# A private network. No agent port is published to your machine: only containers on
+# this network can reach the agents.
+networks:
+  patchpilot: {}

@@ -1,0 +1,8 @@
+# Keep secrets and local clutter out of the image and out of the build.
+.env
+.env.*
+.venv/
+.git/
+__pycache__/
+*.pyc
+runs/
