@@ -1,0 +1,245 @@
+"""Run the stages of a scope, one after another.
+
+  run_pipeline()  choose the scope -> check the agents are up -> run each stage in order,
+                  then write the run report (see orchestrator/report.py)
+  run_stage()     ask one agent once and check what it reports
+
+Each stage receives the request, the repository, the work branch, and the report of
+the stage just before it.
+A stage that fails stops the run. The result says which stage failed and why.
+Retries are not done here: each LLM call retries itself (see common/llm.py).
+"""
+
+import asyncio
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Literal
+from urllib.parse import urlsplit
+
+import httpx
+from a2a.types import AgentCard
+from pydantic import BaseModel
+
+from common import trace
+from common.github import GitHubError, check_branch, parse_repo
+from common.config import plain_http_allowed
+from orchestrator import report
+from orchestrator.client import AgentError, ask_agent, fetch_card, open_http
+from orchestrator.report import RunRecorder
+from orchestrator.scope import STAGES, Scope, choose_scope
+from schemas.run_report import StageStatus
+from schemas.analysis_planning import ImplementationPlan
+from schemas.code_review import CodeReviewReport
+from schemas.common import MAX_AGENT_INPUT_CHARS, AgentStatus, StageInput
+from schemas.development_testing import DevelopmentResult
+from schemas.integration_release import IntegrationReleaseReport
+from schemas.security import SecurityAssessment
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Agent:
+    url: str
+    schema: type[BaseModel]  # the shape this agent's answer must have
+
+
+def _url(env_name: str, port: int) -> str:
+    return os.environ.get(env_name, f"http://127.0.0.1:{port}")
+
+
+# Every agent this orchestrator may use: where it lives and what it returns.
+# The keys are the stage names used in orchestrator/scope.py.
+# Addresses come from configuration only, never from model output.
+AGENTS: dict[str, Agent] = {
+    "analysis_planning": Agent(_url("ANALYSIS_PLANNING_AGENT_URL", 9101), ImplementationPlan),
+    "development_testing": Agent(_url("DEVELOPMENT_TESTING_AGENT_URL", 9102), DevelopmentResult),
+    "code_review": Agent(_url("CODE_REVIEW_AGENT_URL", 9103), CodeReviewReport),
+    "security": Agent(_url("SECURITY_AGENT_URL", 9104), SecurityAssessment),
+    "integration_release": Agent(_url("INTEGRATION_RELEASE_AGENT_URL", 9105), IntegrationReleaseReport),
+}
+
+# Stages that change the repository. They run only when the caller allows writing.
+WRITE_STAGES = {"development_testing", "integration_release"}
+
+
+@dataclass
+class StageOutcome:
+    """How one stage ended. A failed or blocked stage keeps the report it sent, if any."""
+    status: StageStatus
+    report: BaseModel | None = None
+    error: str | None = None
+    steps: list[dict] = field(default_factory=list)
+
+
+class WorkflowResult(BaseModel):
+    """What the orchestrator prints: a summary of the run report."""
+    status: Literal["completed", "failed"]
+    run_id: str
+    scope: str
+    repo: str                        # owner/repo
+    branch: str | None = None        # the work branch, when the run had one
+    results: dict[str, dict]         # stage name -> that agent's report (also for a failed or blocked stage)
+    failed_stage: str | None = None
+    error: str | None = None
+    report: str | None = None        # the folder the full run report was written to
+
+
+# ---------- Small steps ----------
+
+def check_request(request: str) -> str:
+    request = request.strip()
+    if not request or len(request) > MAX_AGENT_INPUT_CHARS:
+        raise ValueError("Request is empty or too long")
+    return request
+
+
+def check_urls(names: list[str]) -> None:
+    """Agent addresses must be https, except on this machine or a trusted private network."""
+    for name in names:
+        parts = urlsplit(AGENTS[name].url)
+        if parts.scheme != "https" and not (parts.scheme == "http" and plain_http_allowed(parts.hostname)):
+            raise RuntimeError(f"URL for agent {name} must be https")
+
+
+async def discover(http: httpx.AsyncClient, names: list[str]) -> dict[str, AgentCard]:
+    """Read the cards of the agents this run needs. All of them must be up."""
+    cards = await asyncio.gather(*(fetch_card(http, n, AGENTS[n].url) for n in names))
+    down = [n for n, card in zip(names, cards) if card is None]
+    if down:
+        raise RuntimeError(f"Agents not available: {', '.join(down)}")
+    return dict(zip(names, cards))
+
+
+def new_branch_name(run_id: str) -> str:
+    """The work branch for this run, named after the run, for example patchpilot/3f9a1c2e."""
+    return os.environ.get("GITHUB_BRANCH_PREFIX", "patchpilot/") + run_id
+
+
+def build_input(
+    request: str,
+    repo: str,
+    branch: str | None,
+    issue: int | None,
+    previous_stage: str | None,
+    previous: BaseModel | None,
+) -> StageInput:
+    """What one stage receives. Only the report of the stage just before it is passed on."""
+    return StageInput(
+        request=request,
+        repo=repo,
+        branch=branch,
+        issue=issue,
+        previous_stage=previous_stage,
+        previous_result=previous.model_dump(mode="json") if previous is not None else None,
+    )
+
+
+async def run_stage(
+    http: httpx.AsyncClient, name: str, card: AgentCard, stage_input: StageInput, run_id: str
+) -> StageOutcome:
+    """Run one stage: ask the agent once, then check what the agent itself reports."""
+    text = stage_input.model_dump_json(exclude_none=True)
+    try:
+        result, steps = await ask_agent(http, card, text, AGENTS[name].schema, run_id)
+    except AgentError as err:
+        return StageOutcome("failed", error=str(err), steps=err.steps)
+    # The call worked, but the agent may report that the work did not. Keep its report.
+    if result.status == AgentStatus.FAILED:
+        return StageOutcome("failed", result, "agent reported FAILED", steps)
+    if result.status == AgentStatus.BLOCKED:
+        return StageOutcome("blocked", result, "agent reported BLOCKED", steps)
+    log.info("stage %s completed", name)
+    return StageOutcome("completed", result, steps=steps)
+
+
+# ---------- The pipeline ----------
+
+async def run_pipeline(
+    request: str,
+    repo_link: str,
+    forced: Scope | None = None,
+    branch: str | None = None,
+    issue: int | None = None,
+    allow_write: bool = False,
+) -> WorkflowResult:
+    """Run the pipeline and write the run report, also when the run fails or cannot start."""
+    recorder = RunRecorder(request, repo_link, branch, issue, allow_write)
+    with trace.collect(recorder.run_id) as steps:
+        try:
+            await _run(recorder, request, repo_link, forced, branch, issue, allow_write)
+        except (ValueError, RuntimeError) as err:   # bad request, missing setting, agent down
+            report.save(recorder.finish(steps, error=str(err)))
+            raise
+        except BaseException:
+            report.save(recorder.finish(steps, error="the run stopped unexpectedly; see the orchestrator log"))
+            raise
+    run = recorder.finish(steps)
+    folder = report.save(run)
+    return WorkflowResult(
+        status="completed" if run.status == "completed" else "failed",
+        run_id=run.run_id,
+        scope=run.scope or "",
+        repo=run.repo or "",
+        branch=run.branch,
+        results={s.stage: s.report for s in run.stages if s.report is not None},
+        failed_stage=run.failed_stage,
+        error=run.error,
+        report=str(folder) if folder else None,
+    )
+
+
+async def _run(
+    recorder: RunRecorder,
+    request: str,
+    repo_link: str,
+    forced: Scope | None,
+    branch: str | None,
+    issue: int | None,
+    allow_write: bool,
+) -> None:
+    """The stages themselves. Everything that happens is written into `recorder`."""
+    request = check_request(request)
+    if issue is not None and issue < 1:
+        raise ValueError("Issue number is not valid")
+    try:
+        repo = parse_repo(repo_link)              # the link becomes owner/repo, or is refused
+        if branch is not None:
+            check_branch(branch)
+    except GitHubError as err:
+        raise ValueError(str(err)) from None
+
+    scope = await choose_scope(request, forced)   # 1. which stages does this need?
+    names = STAGES[scope]
+    check_urls(names)
+    if WRITE_STAGES & set(names):
+        # Writing is never decided by the LLM alone: the caller must have allowed it.
+        if not allow_write:
+            raise ValueError(f"Scope '{scope.value}' changes the repository; allow it with --allow-write")
+        branch = branch or new_branch_name(recorder.run_id)
+    recorder.planned(repo, scope.value, names, branch)
+
+    async with open_http() as http:
+        cards = await discover(http, names)       # 2. are those agents up?
+        trace.record("agents_checked", agents=names)
+        previous_stage, previous = None, None
+        for name in names:                        # 3. one stage after another
+            stage_input = build_input(request, repo, branch, issue, previous_stage, previous)
+            recorder.stage_started(
+                name,
+                received=stage_input.model_dump(mode="json", exclude={"previous_result"}, exclude_none=True),
+                received_report_of=previous_stage,
+            )
+            outcome = await run_stage(http, name, cards[name], stage_input, recorder.run_id)
+            recorder.stage_finished(
+                name,
+                outcome.status,
+                outcome.report.model_dump(mode="json") if outcome.report is not None else None,
+                outcome.error,
+                outcome.steps,
+            )
+            if outcome.status != "completed":
+                log.error("stage %s %s: %s", name, outcome.status, outcome.error)
+                return
+            previous_stage, previous = name, outcome.report
