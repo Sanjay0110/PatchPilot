@@ -409,11 +409,10 @@ LLM_BASE_URL=http://192.168.1.50:8080/v1    # the model server
 LLM_API_KEY=not-needed
 LLM_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit
 TRUSTED_HTTP_HOSTS=192.168.1.50             # allow plain http to this host
-LLM_MAX_TOKENS=4000                         # many local servers stop replies at 512 tokens otherwise
-LLM_TIMEOUT_S=300                           # local models are slower
-LLM_CONTEXT_TOKENS=7000                     # the server's context window
-LLM_REPLY_TOKENS=2000                       # room kept for the reply
+LLM_CONTEXT_TOKENS=7000                     # the server's context window (prompt and reply together)
+LLM_MAX_TOKENS=2500                         # longest reply; the same room is kept free in the context
 LLM_CHARS_PER_TOKEN=4                       # see below
+LLM_TIMEOUT_S=300                           # local models are slower
 ```
 
 - **Model on the same machine as Docker:** use `http://host.docker.internal:PORT/v1`. Inside a
@@ -430,7 +429,7 @@ LLM_CHARS_PER_TOKEN=4                       # see below
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `LLM_MAX_TOKENS` | not sent | Longest reply allowed. Set it for servers that cut replies short. |
+| `LLM_MAX_TOKENS` | `2000` | Longest reply, in tokens. Sent to the provider as the reply cap, and the same room is kept free when prompt size is checked. Raise it if long replies are cut off. |
 | `LLM_TIMEOUT_S` | `120` | Seconds allowed for one model call. |
 | `LLM_JSON_MODE` | `none` | `json_object` asks the provider to force JSON. Leave unset if the provider rejects it. |
 | `TRUSTED_HTTP_HOSTS` | empty | Hosts that may be reached over plain `http`, comma-separated. Everything else needs `https`, except `localhost`. |
@@ -439,8 +438,7 @@ LLM_CHARS_PER_TOKEN=4                       # see below
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `LLM_CONTEXT_TOKENS` | not set | The model's context window. When set, every prompt is checked before it is sent. |
-| `LLM_REPLY_TOKENS` | `2000` | Room kept free for the reply. |
+| `LLM_CONTEXT_TOKENS` | not set | The model's context window. When set, every prompt is checked before it is sent, leaving `LLM_MAX_TOKENS` free for the reply. |
 | `LLM_CHARS_PER_TOKEN` | `3.5` | Characters per token, for the size estimate. |
 | `MAX_PROMPT_CHARS` | `120000` | A hard cap on any prompt, also without a context window. |
 
