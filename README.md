@@ -14,6 +14,8 @@ change, writes it, reviews it, checks it for security problems and opens a pull 
 - **Reviewed before it ships:** blocking review or security findings go back to development to
   be fixed, for up to two rounds, before any pull request is opened.
 - **A report for every run** that shows what each stage received, did and produced.
+- **Resume instead of restart:** a run that failed, was stopped or ended blocked continues from
+  where it left off with `--resume <run id>`.
 
 > **Status: early prototype.** Tested end to end against real GitHub with a small
 > (4-billion-parameter) local model, including the rework loop. Agents do not yet run tests;
@@ -194,6 +196,34 @@ A round starts only when something blocks. Medium and low findings alone never h
 request; they are listed on it. Each round adds three model-heavy stages (about 6–7 minutes on a
 small local model).
 
+### Resuming a run
+
+A run that failed, was stopped, or ended `blocked` can be continued with its run id, which is
+in the printed summary and in the report folder's name:
+
+```bash
+docker compose run --rm orchestrator --resume 3f9a1c2e --allow-write
+```
+
+- **Failed or stopped:** it restarts at the stage that did not complete, in the same rework
+  round, with everything the earlier stages produced. Finished stages are not run again.
+- **Blocked:** it runs **one more rework round** (development fixes, review and security
+  re-check), then opens the pull request if nothing blocks any more. Each `--resume` gives one
+  round, so you can go one round at a time.
+- **Finished** (`ready`, `needs_attention`, `no_changes`): refused; there is nothing to resume.
+
+The request, repository, scope, branch and issue come from the saved run, so leave them out.
+Writing still needs `--allow-write`. The run keeps its id, branch and report folder; the report
+gains an **Attempts** table, and stages run again are marked "attempt 2" and so on.
+
+For safety, a resume is refused when:
+
+- someone else has pushed to the work branch since PatchPilot last wrote to it (this check also
+  runs before every write in a normal run);
+- the run wrote to a branch it did not create (`--branch`);
+- the same run is already being resumed (a `resume.lock` file is in its report folder);
+- the saved report comes from a version of PatchPilot it cannot read.
+
 ---
 
 ## What you get back
@@ -207,9 +237,9 @@ Every run ends with a **status** (did the pipeline run?) and, when it completed,
 |---|---|---|
 | `ready` | Done, nothing left to do. For `full`: the pull request is open and every gate passed. | `0` |
 | `needs_attention` | Done, but `pending` lists findings or open items a person should look at. For `full`, the pull request is open with them listed. | `2` |
-| `blocked` | A gate stopped the run on purpose, for example a critical finding still open after rework. No pull request. | `2` |
+| `blocked` | A gate stopped the run on purpose, for example a critical finding still open after rework. No pull request. [Resume](#resuming-a-run) it for one more rework round. | `2` |
 | `no_changes` | The work branch has no changes, so there was nothing to release. | `2` |
-| *(status `failed`)* | Something broke: a stage failed, an agent was down, or a setting is missing. | `1` |
+| *(status `failed`)* | Something broke: a stage failed, an agent was down, or a setting is missing. Fix the cause, then [resume](#resuming-a-run) it. | `1` |
 
 Check the exit code with `echo $?` (macOS, Linux) or `echo $LASTEXITCODE` (PowerShell).
 
@@ -463,6 +493,7 @@ no agent port is published.
 
 ```
 orchestrator --repo REPO [--scope SCOPE] [--branch BRANCH] [--issue N] [--allow-write] [--max-rework N] REQUEST...
+orchestrator --resume RUN_ID [--allow-write] [--max-rework N]
 ```
 
 With Docker, start it as `docker compose run --rm orchestrator ...`; without Docker, as
@@ -477,6 +508,7 @@ With Docker, start it as `docker compose run --rm orchestrator ...`; without Doc
 | `--issue` | no | A GitHub issue number for the planning agent to read |
 | `--allow-write` | no | Allow commits and a pull request. Writing is never decided by the model alone. |
 | `--max-rework` | no | Most rework rounds for this run (default 2). `0` turns the loop off. |
+| `--resume` | no | Continue a saved run by its run id (see [Resuming a run](#resuming-a-run)). Use it instead of `REQUEST`, `--repo`, `--scope`, `--branch` and `--issue`. |
 
 ### Everyday Docker commands
 
@@ -506,7 +538,11 @@ With Docker, start it as `docker compose run --rm orchestrator ...`; without Doc
 | Review or security takes much longer than usual | The change is being reviewed in parts. The run report lists them under `review_parts`. |
 | `could not reach GitHub (ConnectError)` | A network or DNS hiccup. Reads are retried automatically; if it keeps happening, check your network or Docker's DNS. |
 | GitHub `403` or rate-limit errors | Without a token, GitHub allows about 60 requests an hour. Set `GITHUB_TOKEN`. |
-| Outcome `blocked`, no pull request | Working as designed: a critical or high finding is still open. The pending list and `report.md` show which; fix it, or run again. |
+| Outcome `blocked`, no pull request | Working as designed: a critical or high finding is still open. The pending list and `report.md` show which. `--resume RUN_ID --allow-write` gives it one more rework round. |
+| `branch ... has changed since PatchPilot last wrote to it` | Someone pushed to the work branch. PatchPilot will not write to a branch it no longer controls; start a new run. |
+| `has finished (outcome ...); there is nothing to resume` | Only failed, stopped or blocked runs can be resumed. |
+| `this run is already being resumed ...` | Another resume of the run is going on. If none is, delete the `resume.lock` file named in the message. |
+| `the saved report of run ... could not be read` | The run was saved by a version of PatchPilot this one cannot read. Start a new run. |
 
 ---
 
@@ -562,6 +598,7 @@ passes, and what the report says happened.
 | "Completed" never hides a blocked release | A run has a status and an outcome, with a pending list and exit codes to match. |
 | Retries only where they are safe | Model calls and GitHub reads are retried; writes never are, because repeating a write could duplicate a branch, commit or pull request. |
 | Every run leaves a report | A run that ends without a pull request must say exactly why. |
+| Runs can be resumed, but only on PatchPilot's own branch | A failed or blocked run continues from its saved report instead of starting over. Before every write, PatchPilot checks the branch is still at the commit it last wrote, so it never builds on changes it did not make. |
 
 ---
 
@@ -582,6 +619,8 @@ PatchPilot/
 │   ├── __main__.py                 the command line
 │   ├── scope.py                    scopes, their stages and the rework rule
 │   ├── workflows.py                runs the stages, including the rework loop
+│   ├── resume.py                   --resume: load a saved run and find where to restart
+│   ├── state.py                    where the stage loop stands
 │   ├── client.py                   talks to the agents over A2A
 │   ├── outcome.py                  the run's outcome and pending list
 │   └── report.py                   writes report.md and report.json
@@ -645,13 +684,10 @@ loop, add a rule to `REWORK` in the same file.
 
 Next:
 
-- **Resume a run** with `--resume <run id>`: continue from where it stopped, on the same branch;
-  a blocked run gets one more rework round.
+- Stricter write guardrails: only files the plan named, protected build and access files, never
+  reusing a branch or pull request PatchPilot did not create, and a `--dry-run` mode
 
 Later:
-
-- Stricter write guardrails: only files the plan named, protected build and access files, and a
-  `--dry-run` mode
 - Sandbox containers that run the repository's tests before code review
 - An HTTP API for the orchestrator, so it can run as a long-lived service
 - Separate read-only and write GitHub tokens per agent
