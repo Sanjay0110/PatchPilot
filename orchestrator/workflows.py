@@ -1,8 +1,13 @@
 """Run the stages of a scope, one after another.
 
-  run_pipeline()  choose the scope -> check the agents are up -> run each stage in order,
-                  then write the run report (see orchestrator/report.py)
-  run_stage()     ask one agent once and check what it reports
+  run_pipeline()     choose the scope -> check the agents are up -> run each stage in order,
+                     then write the run report (see orchestrator/report.py)
+  resume_pipeline()  continue a saved run from where it stopped (see orchestrator/resume.py)
+  run_stage()        ask one agent once and check what it reports
+
+Both start the same loop (_loop) from a LoopState: empty for a fresh run, rebuilt from the
+saved report for a resume. The stages that write always receive the commit PatchPilot last
+wrote, and refuse to write if the branch has moved since.
 
 Each stage receives the request, the repository, the work branch, and the report of
 the stage just before it.
@@ -30,10 +35,20 @@ from pydantic import BaseModel
 from common import gates, trace
 from common.github import GitHubError, check_branch, parse_repo
 from common.config import plain_http_allowed
-from orchestrator import outcome, report
+from orchestrator import outcome, report, resume
 from orchestrator.client import AgentError, ask_agent, fetch_card, open_http
 from orchestrator.report import RunRecorder
-from orchestrator.scope import REWORK, STAGES, Scope, choose_scope, max_rework_rounds
+from orchestrator.scope import (
+    GATE_STAGES,
+    REWORK,
+    STAGES,
+    WRITE_STAGES,
+    ReworkRule,
+    Scope,
+    choose_scope,
+    max_rework_rounds,
+)
+from orchestrator.state import LoopState
 from schemas.analysis_planning import ImplementationPlan
 from schemas.code_review import CodeReviewReport
 from schemas.common import (
@@ -73,13 +88,6 @@ AGENTS: dict[str, Agent] = {
     "integration_release": Agent(_url("INTEGRATION_RELEASE_AGENT_URL", 9105), IntegrationReleaseReport),
 }
 
-# Stages that change the repository. They run only when the caller allows writing.
-WRITE_STAGES = {"development_testing", "integration_release"}
-
-# Stages that also receive the gates over all earlier reports (see common/gates.py).
-GATE_STAGES = {"integration_release"}
-
-
 @dataclass
 class StageOutcome:
     """How one stage ended. A failed or blocked stage keeps the report it sent, if any."""
@@ -95,6 +103,7 @@ class WorkflowResult(BaseModel):
     outcome: Outcome | None = None   # ready, needs_attention, blocked or no_changes, when completed
     pending: list[str] = []          # what a person still has to look at or do
     run_id: str
+    attempt: int = 1                 # 1 for a fresh run; each --resume adds one
     scope: str
     repo: str                        # owner/repo
     branch: str | None = None        # the work branch, when the run had one
@@ -143,24 +152,27 @@ def build_input(
     branch: str | None,
     issue: int | None,
     previous_stage: str | None,
-    previous: BaseModel | None,
+    previous: dict | None,
     gates: GateSummary | None = None,
     rework: ReworkRequest | None = None,
     earlier_findings: list[GateFinding] | None = None,
+    expected_head: str | None = None,
 ) -> StageInput:
     """What one stage receives. Only the report of the stage just before it is passed on.
     The release stage also receives the gates; in a rework round development receives the
-    findings to fix, and review and security their earlier open findings to re-check."""
+    findings to fix, and review and security their earlier open findings to re-check. The
+    stages that write receive the commit PatchPilot last wrote, to refuse a branch that moved."""
     return StageInput(
         request=request,
         repo=repo,
         branch=branch,
         issue=issue,
         previous_stage=previous_stage,
-        previous_result=previous.model_dump(mode="json") if previous is not None else None,
+        previous_result=previous,
         gates=gates,
         rework=rework,
         earlier_findings=earlier_findings,
+        expected_head=expected_head,
     )
 
 
@@ -184,6 +196,13 @@ async def run_stage(
 
 # ---------- The pipeline ----------
 
+def _rounds(max_rework: int | None) -> int:
+    """The most rework rounds: --max-rework, else REWORK_MAX_ROUNDS (default 2); 0 turns them off."""
+    if max_rework is not None and max_rework < 0:
+        raise ValueError("--max-rework must be 0 or more")
+    return max_rework if max_rework is not None else max_rework_rounds()
+
+
 async def run_pipeline(
     request: str,
     repo_link: str,
@@ -193,16 +212,53 @@ async def run_pipeline(
     allow_write: bool = False,
     max_rework: int | None = None,
 ) -> WorkflowResult:
-    """Run the pipeline and write the run report, also when the run fails or cannot start.
-
-    `max_rework` limits rework rounds; None uses REWORK_MAX_ROUNDS (default 2), 0 turns them off.
-    """
-    if max_rework is not None and max_rework < 0:
-        raise ValueError("--max-rework must be 0 or more")
+    """Run the pipeline and write the run report, also when the run fails or cannot start."""
+    rounds = _rounds(max_rework)
     recorder = RunRecorder(request, repo_link, branch, issue, allow_write)
+    return await _execute(recorder, lambda: _start(recorder, request, repo_link, forced, branch, issue, allow_write, rounds))
+
+
+async def resume_pipeline(run_id: str, allow_write: bool = False, max_rework: int | None = None) -> WorkflowResult:
+    """Continue a saved run from where it stopped (see orchestrator/resume.py).
+
+    The request, repository, scope, branch and issue come from the saved report. Writing still
+    needs `allow_write`. A refused resume raises ValueError and leaves the saved report as it was.
+    """
+    rounds = _rounds(max_rework)
+    run, folder = resume.load(run_id)
+    with resume.lock(folder):
+        try:
+            scope = Scope(run.scope or "")
+        except ValueError:
+            raise ValueError(f"run {run_id} has no scope to resume; start a new run") from None
+        names = STAGES[scope]
+        state, restarted_at = resume.plan(run, names, REWORK.get(scope), rounds)
+        if WRITE_STAGES & set(names):
+            if not allow_write:
+                raise ValueError(f"Run {run_id} changes the repository; allow it with --allow-write")
+            if run.branch != new_branch_name(run_id):
+                # PatchPilot only writes to a branch it created for this run.
+                raise ValueError(f"run {run_id} wrote to {run.branch}, a branch it did not create; it cannot be resumed")
+        check_urls(names)
+        log.info("resuming run %s at %s", run_id, restarted_at)
+        recorder = RunRecorder.resumed(run, restarted_at, allow_write)
+        extra_round = state.round_number > run.rework_rounds  # a blocked run: the resume starts a new round
+
+        async def body() -> None:
+            if extra_round:
+                recorder.rework_round(state.round_number)
+                trace.record("rework_round", round=state.round_number, of=state.rounds_allowed, resumed=True,
+                             findings_to_fix=len(state.rework.findings) if state.rework else 0)
+            await _loop(recorder, run.request, run.repo or "", run.branch, run.issue, names, REWORK.get(scope), state)
+
+        return await _execute(recorder, body)
+
+
+async def _execute(recorder: RunRecorder, body) -> WorkflowResult:
+    """Run `body`, then write the run report, also when the run fails or stops unexpectedly."""
     with trace.collect(recorder.run_id) as steps:
         try:
-            await _run(recorder, request, repo_link, forced, branch, issue, allow_write, max_rework)
+            await body()
         except (ValueError, RuntimeError) as err:   # bad request, missing setting, agent down
             report.save(recorder.finish(steps, error=str(err)))
             raise
@@ -217,10 +273,11 @@ async def run_pipeline(
         outcome=run.outcome,
         pending=run.pending,
         run_id=run.run_id,
+        attempt=run.attempt,
         scope=run.scope or "",
         repo=run.repo or "",
         branch=run.branch,
-        results={s.stage: s.report for s in run.stages if s.report is not None},
+        results=outcome.latest_reports(run),
         failed_stage=run.failed_stage,
         blocked_stage=run.blocked_stage,
         rework_rounds=run.rework_rounds,
@@ -229,7 +286,7 @@ async def run_pipeline(
     )
 
 
-async def _run(
+async def _start(
     recorder: RunRecorder,
     request: str,
     repo_link: str,
@@ -237,9 +294,9 @@ async def _run(
     branch: str | None,
     issue: int | None,
     allow_write: bool,
-    max_rework: int | None,
+    rounds: int,
 ) -> None:
-    """The stages themselves. Everything that happens is written into `recorder`."""
+    """A fresh run: check the input, choose the scope, then run the stages from the first."""
     request = check_request(request)
     if issue is not None and issue < 1:
         raise ValueError("Issue number is not valid")
@@ -259,63 +316,74 @@ async def _run(
             raise ValueError(f"Scope '{scope.value}' changes the repository; allow it with --allow-write")
         branch = branch or new_branch_name(recorder.run_id)
     recorder.planned(repo, scope.value, names, branch)
+    await _loop(recorder, request, repo, branch, issue, names, REWORK.get(scope), LoopState(rounds_allowed=rounds))
 
-    rule = REWORK.get(scope)
-    rounds_allowed = max_rework if max_rework is not None else max_rework_rounds()
 
+async def _loop(
+    recorder: RunRecorder,
+    request: str,
+    repo: str,
+    branch: str | None,
+    issue: int | None,
+    names: list[str],
+    rule: ReworkRule | None,
+    state: LoopState,
+) -> None:
+    """Run the stages from `state.position`, looping back on rework. Everything that happens is
+    written into `recorder`; `state` says where to start (a fresh run starts at the first stage)."""
+    # The agents needed from here on, including the one a rework round goes back to.
+    first = min([state.position] + ([names.index(rule.back_to)] if rule and rule.back_to in names else []))
     async with open_http() as http:
-        cards = await discover(http, names)       # 2. are those agents up?
-        trace.record("agents_checked", agents=names)
-        previous_stage, previous = None, None
-        reports: dict[str, dict] = {}             # each stage's latest report
-        findings: dict[str, list[GateFinding]] = {}  # the gates' record of findings across rounds
-        changed: list[str] = []                   # files development wrote, over all rounds
-        round_number, rework = 0, None
-        position = 0
-        while position < len(names):              # 3. one stage after another, looping back on rework
-            name = names[position]
+        cards = await discover(http, names[first:])  # 2. are those agents up?
+        trace.record("agents_checked", agents=names[first:])
+        while state.position < len(names):        # 3. one stage after another, looping back on rework
+            name = names[state.position]
             stage_input = build_input(
-                request, repo, branch, issue, previous_stage, previous,
-                gates=recorder.gated(outcome.gate_summary(reports, findings)) if name in GATE_STAGES else None,
-                rework=rework if rule and name == rule.back_to else None,
-                earlier_findings=[f for f in findings.get(name, []) if f.status == "open"]
-                if round_number and rule and name in rule.checks else None,
+                request, repo, branch, issue, state.previous_stage, state.previous,
+                gates=recorder.gated(outcome.gate_summary(state.reports, state.findings)) if name in GATE_STAGES else None,
+                rework=state.rework if rule and name == rule.back_to else None,
+                earlier_findings=[f for f in state.findings.get(name, []) if f.status == "open"]
+                if state.round_number and rule and name in rule.checks else None,
+                expected_head=state.last_head if name in WRITE_STAGES else None,
             )
             recorder.stage_started(
                 name,
                 received=stage_input.model_dump(mode="json", exclude={"previous_result"}, exclude_none=True),
-                received_report_of=previous_stage,
-                round_number=round_number,
+                received_report_of=state.previous_stage,
+                round_number=state.round_number,
             )
             ended = await run_stage(http, name, cards[name], stage_input, recorder.run_id)
             dumped = ended.report.model_dump(mode="json") if ended.report is not None else None
-            recorder.stage_finished(name, ended.status, dumped, ended.error, ended.steps, round_number=round_number)
+            recorder.stage_finished(name, ended.status, dumped, ended.error, ended.steps, round_number=state.round_number)
             if ended.status != "completed":
                 log.error("stage %s %s: %s", name, ended.status, ended.error)
                 return
-            previous_stage, previous = name, ended.report
-            reports[name] = dumped
+            state.previous_stage, state.previous = name, dumped
+            state.reports[name] = dumped
             if name in gates.REPORT_TYPES:
-                findings[name] = gates.track(name, dumped, findings.get(name, []), round_number)
+                state.findings[name] = gates.track(name, dumped, state.findings.get(name, []), state.round_number)
+                recorder.tracked(state.findings)
             if isinstance(ended.report, DevelopmentResult):
-                changed += [p for p in ended.report.files_created + ended.report.files_modified if p not in changed]
+                written = ended.report.files_created + ended.report.files_modified
+                state.changed += [p for p in written if p not in state.changed]
+                state.last_head = ended.report.head_commit or state.last_head
 
             # 4. After the last check of a round: if the gates fail and rounds are left, go back and fix.
             if rule and name == rule.checks[-1]:
-                summary = recorder.gated(outcome.gate_summary(reports, findings))
-                if not summary.passed and round_number < rounds_allowed:
-                    round_number += 1
-                    rework = ReworkRequest(
-                        round=round_number,
-                        max_rounds=rounds_allowed,
+                summary = recorder.gated(outcome.gate_summary(state.reports, state.findings))
+                if not summary.passed and state.round_number < state.rounds_allowed:
+                    state.round_number += 1
+                    state.rework = ReworkRequest(
+                        round=state.round_number,
+                        max_rounds=state.rounds_allowed,
                         findings=gates.prioritized(summary.blocking + summary.open),  # every open finding
-                        plan=reports.get("analysis_planning"),
-                        changed_files=changed,
+                        plan=state.reports.get("analysis_planning"),
+                        changed_files=list(state.changed),
                     )
-                    log.info("gates failed: rework round %d of %d", round_number, rounds_allowed)
-                    trace.record("rework_round", round=round_number, of=rounds_allowed,
+                    log.info("gates failed: rework round %d of %d", state.round_number, state.rounds_allowed)
+                    trace.record("rework_round", round=state.round_number, of=state.rounds_allowed,
                                  blocking=len(summary.blocking), open_not_blocking=len(summary.open))
-                    recorder.rework_round(round_number)
-                    position = names.index(rule.back_to)
+                    recorder.rework_round(state.round_number)
+                    state.position = names.index(rule.back_to)
                     continue
-            position += 1
+            state.position += 1

@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from schemas.common import GateSummary
+from schemas.common import GateFinding, GateSummary
 
 StageStatus = Literal["completed", "failed", "blocked", "not_run"]
 RunStatus = Literal["running", "completed", "failed", "error"]
@@ -24,7 +24,8 @@ Outcome = Literal["ready", "needs_attention", "blocked", "no_changes"]
 class StageRecord(BaseModel):
     """One stage of the run."""
     stage: str
-    round: int = 0                      # 0: the first pass; 1, 2: rework rounds
+    round: int = 0                      # 0: the first pass; 1, 2, ...: rework rounds
+    attempt: int = 1                    # which try of the run ran it (--resume adds tries)
     status: StageStatus = "not_run"
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -36,6 +37,17 @@ class StageRecord(BaseModel):
     report: dict | None = None          # the agent's report, when it sent one
     error: str | None = None
     steps: list[dict] = Field(default_factory=list)  # what the agent recorded while working
+
+
+class Attempt(BaseModel):
+    """One try of a run: the first start, or a --resume."""
+    number: int
+    started_at: datetime
+    finished_at: datetime | None = None
+    restarted_at: str | None = None     # where a resume picked up, e.g. "security (rework round 1)"
+    status: RunStatus = "running"
+    outcome: Outcome | None = None
+    error: str | None = None
 
 
 class RunReport(BaseModel):
@@ -59,7 +71,10 @@ class RunReport(BaseModel):
 
     stages: list[StageRecord] = Field(default_factory=list)
     gates: GateSummary | None = None    # the gates over the review and security findings, when there were any
+    findings: dict[str, list[GateFinding]] = Field(default_factory=dict)  # the gates' record per stage, for --resume
     rework_rounds: int = 0              # rework rounds used (see orchestrator/scope.py REWORK)
+    attempt: int = 1                    # the current try; earlier ones are in `attempts`
+    attempts: list[Attempt] = Field(default_factory=list)
     failed_stage: str | None = None
     blocked_stage: str | None = None
     error: str | None = None

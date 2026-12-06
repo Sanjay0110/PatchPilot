@@ -115,3 +115,6 @@ class StageInput(BaseModel):
     gates: GateSummary | None = None      # for the release stage: the gates over all earlier reports
     rework: ReworkRequest | None = None   # for development in a rework round
     earlier_findings: list[GateFinding] | None = None  # for review and security in a rework round: their open findings
+    # For the stages that write: the commit PatchPilot last wrote to the work branch. If the
+    # branch has moved since (someone else pushed), the stage refuses to write.
+    expected_head: str | None = None

@@ -20,14 +20,14 @@ def gate_summary(reports: dict[str, dict], findings: dict[str, list[GateFinding]
     return gates.evaluate(review=reports.get("code_review"), security=reports.get("security"), findings=findings)
 
 
-def _latest_reports(run: RunReport) -> dict[str, dict]:
+def latest_reports(run: RunReport) -> dict[str, dict]:
     """Each stage's latest report (stages are recorded in the order they ran)."""
     return {s.stage: s.report for s in run.stages if s.report is not None}
 
 
 def assess(run: RunReport) -> tuple[Outcome | None, list[str], GateSummary | None]:
     """Outcome, pending items and gates. A run that failed or errored has no outcome."""
-    reports = _latest_reports(run)
+    reports = latest_reports(run)
     summary = run.gates or gate_summary(reports)
     if run.status != "completed":
         return None, [], summary

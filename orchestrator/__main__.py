@@ -1,6 +1,7 @@
 """Command-line entry for the orchestrator.
 
   uv run --env-file .env python -m orchestrator --repo https://github.com/owner/repo "your request"
+  uv run --env-file .env python -m orchestrator --resume 3f9a1c2e --allow-write
 
 Options:
   --scope NAME     run exactly this scope instead of letting the LLM decide
@@ -8,6 +9,8 @@ Options:
   --issue N        an issue number the request is about
   --allow-write    let the run change the repository (commit to a work branch, open a pull request)
   --max-rework N   most rework rounds when review or security block (default 2; 0 turns it off)
+  --resume ID      continue a saved run from where it stopped; a blocked run gets one more rework
+                   round. The request, repository, scope, branch and issue come from the saved run.
 
 Every run writes a report to runs/<started>-<run id>/ (report.md to read, report.json in full),
 also when it fails. See orchestrator/report.py.
@@ -22,14 +25,20 @@ import sys
 
 from common import trace
 from orchestrator.scope import STAGES, Scope
-from orchestrator.workflows import run_pipeline
+from orchestrator.workflows import resume_pipeline, run_pipeline
 
 log = logging.getLogger("orchestrator")
 
+
+def _refuse(message: str) -> None:
+    log.error("%s", message)
+    sys.exit(1)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="orchestrator")
-    parser.add_argument("request", nargs="+", help="what you want done")
-    parser.add_argument("--repo", required=True, help="the repository: a GitHub link or owner/repo")
+    parser.add_argument("request", nargs="*", help="what you want done (not with --resume)")
+    parser.add_argument("--repo", help="the repository: a GitHub link or owner/repo (not with --resume)")
     parser.add_argument(
         "--scope",
         choices=[scope.value for scope in STAGES],
@@ -43,24 +52,30 @@ if __name__ == "__main__":
         type=int,
         help="most rework rounds when review or security block (default: REWORK_MAX_ROUNDS, or 2; 0 turns it off)",
     )
+    parser.add_argument("--resume", metavar="RUN_ID", help="continue a saved run from where it stopped")
     args = parser.parse_args()
 
     trace.setup_logging()
-    try:
-        result = asyncio.run(
-            run_pipeline(
-                " ".join(args.request),
-                args.repo,
-                forced=Scope(args.scope) if args.scope else None,
-                branch=args.branch,
-                issue=args.issue,
-                allow_write=args.allow_write,
-                max_rework=args.max_rework,
-            )
+    if args.resume:
+        if args.request or args.repo or args.scope or args.branch or args.issue:
+            _refuse("--resume takes the request, repository, scope, branch and issue from the saved run; leave them out")
+        work = resume_pipeline(args.resume, allow_write=args.allow_write, max_rework=args.max_rework)
+    else:
+        if not args.request or not args.repo:
+            _refuse("give a request and --repo, or --resume RUN_ID to continue a saved run")
+        work = run_pipeline(
+            " ".join(args.request),
+            args.repo,
+            forced=Scope(args.scope) if args.scope else None,
+            branch=args.branch,
+            issue=args.issue,
+            allow_write=args.allow_write,
+            max_rework=args.max_rework,
         )
-    except (ValueError, RuntimeError) as err:  # bad request, missing setting, agent down
-        log.error("%s", err)
-        sys.exit(1)
+    try:
+        result = asyncio.run(work)
+    except (ValueError, RuntimeError) as err:  # bad request, missing setting, agent down, refused resume
+        _refuse(str(err))
     except Exception:
         log.exception("workflow failed")
         sys.exit(1)

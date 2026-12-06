@@ -80,6 +80,8 @@ async def run(task: str) -> DevelopmentResult:
     if not branch:
         raise RuntimeError("no work branch was given")
     github.check_branch(branch, writing=True)
+    if stage_input.expected_head:  # PatchPilot wrote to this branch before: it must not have moved
+        await github.require_head(repo, branch, stage_input.expected_head)
     if stage_input.rework is not None:
         return await rework_round(stage_input, stage_input.rework)
 

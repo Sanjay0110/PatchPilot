@@ -53,6 +53,12 @@ class ReworkRule:
     back_to: str              # the stage that fixes the findings
 
 
+# Stages that change the repository. They run only when the caller allows writing.
+WRITE_STAGES = {"development_testing", "integration_release"}
+
+# Stages that also receive the gates over all earlier reports (see common/gates.py).
+GATE_STAGES = {"integration_release"}
+
 # Scopes with a rework loop. The orchestrator's runner has no stage names built in.
 REWORK: dict[Scope, ReworkRule] = {
     Scope.FULL: ReworkRule(checks=("code_review", "security"), back_to="development_testing"),

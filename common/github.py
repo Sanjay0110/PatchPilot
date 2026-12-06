@@ -16,7 +16,7 @@ The token is sent with every GitHub call when it is set. What it can reach is de
 on GitHub, by the repositories you gave that token access to.
 
 Link:     parse_repo
-Reading:  list_files, read_file, get_issue, get_diff
+Reading:  list_files, read_file, get_issue, get_diff, branch_head, require_head
 Writing:  create_branch, write_file, open_pull_request
 
 Everything read from a repository or an issue is untrusted text. Put it in a prompt as
@@ -282,6 +282,26 @@ async def get_diff(repo: str, base: str, head: str) -> str:
     if len(response.text) > MAX_DIFF_CHARS:
         raise GitHubError("the diff is too large to read in one piece")
     return response.text
+
+
+async def branch_head(repo: str, branch: str) -> str | None:
+    """The commit a branch points at, or None when the branch does not exist."""
+    _check_repo(repo), _check_ref(branch)
+    response = await _request("GET", repo, f"/git/ref/heads/{quote(branch, safe='/')}", expected=(200, 404))
+    if response.status_code == 404:
+        return None
+    return str(response.json()["object"]["sha"])
+
+
+async def require_head(repo: str, branch: str, expected: str) -> None:
+    """Refuse to go on when the branch is no longer at the commit PatchPilot last wrote:
+    someone else has pushed to it, and PatchPilot never touches a branch it does not control."""
+    head = await branch_head(repo, branch)
+    if head != expected:
+        raise GitHubError(
+            f"branch {branch} has changed since PatchPilot last wrote to it "
+            f"(expected {expected[:12]}, found {head[:12] if head else 'no branch'}); refusing to write"
+        )
 
 
 # ---------- Writing ----------

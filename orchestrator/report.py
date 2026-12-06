@@ -19,7 +19,7 @@ import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
-from schemas.run_report import RunReport, StageRecord, StageStatus
+from schemas.run_report import Attempt, RunReport, StageRecord, StageStatus
 
 log = logging.getLogger(__name__)
 
@@ -42,19 +42,47 @@ class RunRecorder:
     """Fills in one RunReport while the run goes on."""
 
     def __init__(self, request: str, repo_link: str, branch: str | None, issue: int | None, allow_write: bool):
+        started = _now()
         self.report = RunReport(
             run_id=new_run_id(),
-            started_at=_now(),
+            started_at=started,
             request=request,
             repo_link=repo_link,
             branch=branch,
             issue=issue,
             allow_write=allow_write,
+            attempts=[Attempt(number=1, started_at=started)],
         )
+        self._earlier_steps: list[dict] = []
+
+    @classmethod
+    def resumed(cls, report: RunReport, restarted_at: str, allow_write: bool) -> "RunRecorder":
+        """Continue a saved run as a new attempt. Earlier attempts and stages stay in the report."""
+        recorder = cls.__new__(cls)
+        recorder.report = report
+        recorder._earlier_steps = list(report.orchestrator_steps)
+        if not report.attempts:  # saved before attempts were recorded
+            report.attempts = [Attempt(
+                number=report.attempt, started_at=report.started_at, finished_at=report.finished_at,
+                status=report.status, outcome=report.outcome, error=report.error,
+            )]
+        for stage in report.stages:  # stopped part-way in the earlier attempt
+            if stage.status == "not_run" and stage.started_at is not None:
+                stage.status, stage.error = "failed", "stopped before it finished"
+        report.attempt = max(a.number for a in report.attempts) + 1
+        report.attempts.append(Attempt(number=report.attempt, started_at=_now(), restarted_at=restarted_at))
+        report.status, report.outcome, report.pending = "running", None, []
+        report.failed_stage = report.blocked_stage = report.error = None
+        report.allow_write = allow_write
+        return recorder
 
     @property
     def run_id(self) -> str:
         return self.report.run_id
+
+    @property
+    def _attempt(self) -> Attempt:
+        return self.report.attempts[-1]
 
     def planned(self, repo: str, scope: str, stages: list[str], branch: str | None) -> None:
         """The run knows what it will do: every stage starts as not_run."""
@@ -62,12 +90,17 @@ class RunRecorder:
         self.report.stages = [StageRecord(stage=name) for name in stages]
 
     def _stage(self, name: str, round_number: int) -> StageRecord:
-        """The record of this stage in this round. A rework round adds new records, placed before
-        the stages that have not run yet, so the report reads in the order things happened."""
+        """The record of this stage in this round and attempt. A rework round or a resumed stage
+        adds a new record, placed before the stages that have not run yet, so the report reads in
+        the order things happened and a failed earlier try stays visible."""
+        attempt = self.report.attempt
         for stage in self.report.stages:
-            if stage.stage == name and stage.round == round_number:
+            same = stage.stage == name and stage.round == round_number
+            waiting = stage.status == "not_run" and stage.started_at is None
+            if same and (stage.attempt == attempt or waiting):
+                stage.attempt = attempt
                 return stage
-        record = StageRecord(stage=name, round=round_number)
+        record = StageRecord(stage=name, round=round_number, attempt=attempt)
         waiting = next((i for i, s in enumerate(self.report.stages) if s.status == "not_run" and s.started_at is None), None)
         self.report.stages.insert(len(self.report.stages) if waiting is None else waiting, record)
         return record
@@ -98,14 +131,17 @@ class RunRecorder:
         """Close the report. `error` means the run could not start or stopped unexpectedly."""
         report = self.report
         report.finished_at = _now()
-        report.seconds = _seconds(report.started_at, report.finished_at)
-        report.orchestrator_steps = list(orchestrator_steps)
+        report.orchestrator_steps = self._earlier_steps + list(orchestrator_steps)
         if error is not None:
             report.status, report.error = "error", error
         elif report.failed_stage is not None:
             report.status = "failed"
         else:
             report.status = "completed"
+        attempt = self._attempt
+        attempt.finished_at, attempt.status, attempt.error = report.finished_at, report.status, report.error
+        # Duration: the time spent running, over all attempts (not the gaps between them).
+        report.seconds = round(sum(_seconds(a.started_at, a.finished_at) or 0 for a in report.attempts), 1)
         return report
 
     def gated(self, summary):
@@ -114,12 +150,17 @@ class RunRecorder:
             self.report.gates = summary
         return summary
 
+    def tracked(self, findings: dict) -> None:
+        """Keep the gates' record of findings, so a resume can continue from it."""
+        self.report.findings = {stage: list(items) for stage, items in findings.items()}
+
     def rework_round(self, round_number: int) -> None:
         self.report.rework_rounds = round_number
 
     def assessed(self, outcome, pending: list[str], gates) -> RunReport:
         """Add what the run means (see orchestrator/outcome.py)."""
         self.report.outcome, self.report.pending, self.report.gates = outcome, pending, gates
+        self._attempt.outcome = outcome
         return self.report
 
 
@@ -236,7 +277,8 @@ def _steps_block(steps: list[dict]) -> str:
 
 
 def _label(stage: StageRecord) -> str:
-    return f"{stage.stage} (rework round {stage.round})" if stage.round else stage.stage
+    notes = ([f"rework round {stage.round}"] if stage.round else []) + ([f"attempt {stage.attempt}"] if stage.attempt > 1 else [])
+    return f"{stage.stage} ({', '.join(notes)})" if notes else stage.stage
 
 
 def render_markdown(report: RunReport) -> str:
@@ -254,6 +296,8 @@ def render_markdown(report: RunReport) -> str:
     ]
     if report.rework_rounds:
         rows.append(("Rework rounds", report.rework_rounds))
+    if len(report.attempts) > 1:
+        rows.append(("Attempts", f"{len(report.attempts)} (resumed {len(report.attempts) - 1} time(s))"))
     if report.error:
         rows.append(("Stopped", f"{report.failed_stage or 'before the stages'}: {report.error}"))
     if report.blocked_stage:
@@ -271,6 +315,15 @@ def render_markdown(report: RunReport) -> str:
         if report.gates.resolved:
             fixed = "\n".join(f"- [{f.stage}] {f.severity.value}: {f.title}" for f in report.gates.resolved)
             out += ["**Fixed during rework**", "", _fence(fixed), ""]
+
+    if len(report.attempts) > 1:
+        out += ["## Attempts", "", "| # | Started | Restarted at | Duration | Status | Outcome |", "|---|---|---|---|---|---|"]
+        out += [
+            f"| {a.number} | {_time(a.started_at)} | {_cell(a.restarted_at or 'the beginning')} | "
+            f"{_duration(_seconds(a.started_at, a.finished_at))} | {a.status} | {_cell(a.outcome or a.error)} |"
+            for a in report.attempts
+        ]
+        out.append("")
 
     if report.stages:
         out += ["## Stages", "", "| # | Stage | Status | Time | Received report of | Outcome |", "|---|---|---|---|---|---|"]

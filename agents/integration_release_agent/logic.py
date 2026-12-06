@@ -73,6 +73,8 @@ async def run(task: str) -> IntegrationReleaseReport:
     if not branch:
         raise RuntimeError("no work branch was given")
     github.check_branch(branch, writing=True)
+    if stage_input.expected_head:  # open a pull request only for the commits PatchPilot wrote
+        await github.require_head(repo, branch, stage_input.expected_head)
 
     base = await github.get_default_branch(repo)
     diff = await github.get_diff(repo, base, branch)
