@@ -12,9 +12,11 @@ To switch models, change those three values. No code changes.
 
 Prompt size (optional; see .env.example):
 
+  LLM_MAX_TOKENS       the longest reply, in tokens (default 2000). One value with two uses: it
+                       is sent to the provider as the reply cap, and the same room is kept free
+                       in the context window, so a reply can never run out of space.
   LLM_CONTEXT_TOKENS   the model's context window. When set, a prompt that would not leave
-                       LLM_REPLY_TOKENS free for the reply is refused before it is sent.
-  LLM_REPLY_TOKENS     room kept free for the reply (default 2000)
+                       LLM_MAX_TOKENS free for the reply is refused before it is sent.
   LLM_CHARS_PER_TOKEN  characters per token, for the estimate (default 3.5)
   MAX_PROMPT_CHARS     a hard cap on any prompt, also when no context is set (default 120000)
 
@@ -72,12 +74,12 @@ def _int_env(name: str, default: int | None = None) -> int | None:
 
 
 CONTEXT_TOKENS = _int_env("LLM_CONTEXT_TOKENS")             # None: the model's limit is not known
-REPLY_TOKENS = _int_env("LLM_REPLY_TOKENS", 2000)
+MAX_TOKENS = _int_env("LLM_MAX_TOKENS", 2000)               # the reply cap, and the room kept for it
 CHARS_PER_TOKEN = float(os.environ.get("LLM_CHARS_PER_TOKEN", "").strip() or 3.5)
 MAX_PROMPT_CHARS = _int_env("MAX_PROMPT_CHARS", 120_000)
 
-if CONTEXT_TOKENS is not None and CONTEXT_TOKENS <= REPLY_TOKENS:
-    raise RuntimeError("LLM_CONTEXT_TOKENS must be larger than LLM_REPLY_TOKENS")
+if CONTEXT_TOKENS is not None and CONTEXT_TOKENS <= MAX_TOKENS:
+    raise RuntimeError("LLM_CONTEXT_TOKENS must be larger than LLM_MAX_TOKENS")
 if CHARS_PER_TOKEN <= 0:
     raise RuntimeError("LLM_CHARS_PER_TOKEN must be a positive number")
 
@@ -90,7 +92,7 @@ def prompt_limit_chars() -> int:
     """The largest prompt, in characters, that may be sent to the model."""
     if CONTEXT_TOKENS is None:
         return MAX_PROMPT_CHARS
-    return min(MAX_PROMPT_CHARS, int((CONTEXT_TOKENS - REPLY_TOKENS) * CHARS_PER_TOKEN))
+    return min(MAX_PROMPT_CHARS, int((CONTEXT_TOKENS - MAX_TOKENS) * CHARS_PER_TOKEN))
 
 
 def _schema_text(output: type[BaseModel]) -> str:
@@ -121,8 +123,8 @@ def _too_large_message(chars: int) -> str:
         return f"the prompt is {chars} characters; MAX_PROMPT_CHARS allows {limit}. Nothing was cut."
     return (
         f"the prompt is about {estimate_tokens(chars)} tokens, but the model takes at most "
-        f"{CONTEXT_TOKENS - REPLY_TOKENS} for a prompt (LLM_CONTEXT_TOKENS {CONTEXT_TOKENS} minus "
-        f"LLM_REPLY_TOKENS {REPLY_TOKENS}). Nothing was cut: use a model with a larger context, "
+        f"{CONTEXT_TOKENS - MAX_TOKENS} for a prompt (LLM_CONTEXT_TOKENS {CONTEXT_TOKENS} minus "
+        f"LLM_MAX_TOKENS {MAX_TOKENS}). Nothing was cut: use a model with a larger context, "
         f"or a smaller request or change."
     )
 
@@ -145,11 +147,10 @@ def _request_body(model: str, system: str, text: str, output: type[BaseModel]) -
             {"role": "system", "content": _system_message(system, output)},
             {"role": "user", "content": text},
         ],
+        # Always sent: the same room is kept free in the context window (prompt_limit_chars), and
+        # some servers cut replies short unless told how long they may be (local ones often at 512).
+        "max_tokens": MAX_TOKENS,
     }
-    # Some servers cut replies short unless told how long they may be (local ones often at 512 tokens).
-    max_tokens = os.environ.get("LLM_MAX_TOKENS", "").strip()
-    if max_tokens:
-        body["max_tokens"] = int(max_tokens)
     json_mode = os.environ.get("LLM_JSON_MODE", "none")
     if json_mode == "json_object":  # optional; some providers reject it, so it is off by default
         body["response_format"] = {"type": "json_object"}
