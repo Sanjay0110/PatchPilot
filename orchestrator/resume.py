@@ -5,7 +5,8 @@
   lock()   one resume of a run at a time
 
 Where a resume restarts:
-  failed, or stopped part-way   the first stage that did not complete, in its rework round
+  failed, or stopped part-way   the first stage that did not complete (and was not run again by
+                                a later attempt), in its rework round
   blocked by the gates          one more rework round (each resume gives exactly one)
   ready, needs_attention or no_changes   refused: the run has finished
 
@@ -82,6 +83,18 @@ def _findings(run: RunReport) -> dict[str, list[GateFinding]]:
     return rebuilt
 
 
+def _superseded(stages: list[StageRecord], index: int) -> bool:
+    """A record that a later attempt ran again (same stage, same round): the later one counts."""
+    record = stages[index]
+    return any(s.stage == record.stage and s.round == record.round for s in stages[index + 1:] if s.started_at)
+
+
+def last_commit(steps: list[dict]) -> str | None:
+    """The last commit a stage put on the work branch, from its recorded steps (common/github.py)."""
+    commits = [s.get("commit") for s in steps if s.get("kind") == "branch_write" and s.get("commit")]
+    return str(commits[-1]) if commits else None
+
+
 def _rework(state: LoopState, round_number: int, max_rounds: int) -> ReworkRequest:
     summary = gates.evaluate(state.reports.get("code_review"), state.reports.get("security"), state.findings)
     return ReworkRequest(
@@ -106,13 +119,18 @@ def plan(run: RunReport, names: list[str], rule: ReworkRule | None, configured_r
         run.status == "completed" and run.outcome == "blocked" and rule is not None
         and run.blocked_stage in GATE_STAGES and run.gates is not None and not run.gates.passed
     )
-    restart_at = None if gate_block else next((i for i, s in enumerate(run.stages) if s.status != "completed"), None)
+    restart_at = None if gate_block else next(
+        (i for i, s in enumerate(run.stages) if s.status != "completed" and not _superseded(run.stages, i)), None
+    )
     if restart_at is None and not gate_block:
         raise ValueError(f"every stage of run {run.run_id} has completed; there is nothing to resume")
 
-    # Rebuild what the loop knew from the stages that completed before the restart point.
+    # Rebuild what the loop knew from the stages before the restart point, in the order they ran.
     state = LoopState(findings=_findings(run))
-    for record in run.stages[: restart_at if restart_at is not None else len(run.stages)]:
+    for record in run.stages[: restart_at + 1 if restart_at is not None else len(run.stages)]:
+        # Every commit PatchPilot put on the branch, also by a stage that failed after writing:
+        # the next write expects the branch to be exactly there.
+        state.last_head = last_commit(record.steps) or state.last_head
         if record.status != "completed" or record.report is None:
             continue
         state.reports[record.stage] = record.report

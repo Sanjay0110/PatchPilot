@@ -258,6 +258,11 @@ def _describe(step: dict) -> str:
             f"picked {len(s.get('picked', []))} of {s.get('repository_files')} files: "
             f"{', '.join(s.get('picked', []))}. Reason: {s.get('reason', '')}"
         )
+    if kind == "branch_write":
+        what = f"wrote {s['path']}" if s.get("path") else f"created the branch from {s.get('created_from')}"
+        return f"{what} on {s.get('branch')}: commit {str(s.get('commit'))[:12]}"
+    if kind == "paths_refused":
+        return f"answer {s.get('answer')} changed files it may not change: {json.dumps(s.get('paths'))}"
     if kind == "files_read":
         chars = s.get("chars") or {}
         skipped = s.get("skipped") or {}

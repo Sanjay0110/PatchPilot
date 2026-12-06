@@ -6,16 +6,30 @@ token: this code adds it to each request.
 Which repository to work on is not configured here. It arrives with each request to
 the orchestrator, as a link, and parse_repo() turns that link into owner/repo.
 
-Settings, from .env (both optional):
-  GITHUB_TOKEN          a fine-grained token. Without it, only public repositories
-                        can be read and nothing can be written.
-  GITHUB_BRANCH_PREFIX  agents may write only to branches that start with this
-                        (default: patchpilot/)
+Settings, from .env (all optional):
+  GITHUB_TOKEN           a fine-grained token. Without it, only public repositories
+                         can be read and nothing can be written.
+  GITHUB_BRANCH_PREFIX   agents may write only to branches that start with this
+                         (default: patchpilot/)
+  EXTRA_PROTECTED_PATHS  more files agents may never write, added to PROTECTED_PATHS
+                         (comma separated, same pattern rules)
 
 The token is sent with every GitHub call when it is set. What it can reach is decided
 on GitHub, by the repositories you gave that token access to.
 
+The rules for writing are enforced here, not left to prompts:
+  - only three kinds of write are ever sent (ALLOWED_WRITES): create a branch, write a
+    file on it, open a pull request from it. Merging, force-pushing, deleting a branch,
+    and closing or commenting on issues and pull requests cannot be sent at all.
+  - every write goes to a branch that starts with GITHUB_BRANCH_PREFIX, never to main.
+  - a branch is written only if PatchPilot creates it: create_branch refuses one that
+    exists, and a run checks the branch has not moved before each later write.
+  - a pull request is opened only if none is open for the branch yet; one that PatchPilot
+    did not open is never reused.
+  - protected files (PROTECTED_PATHS) are never written.
+
 Link:     parse_repo
+Checks:   check_branch, check_file, write_refusal, protected_rule, protected_patterns
 Reading:  list_files, read_file, get_issue, get_diff, branch_head, require_head
 Writing:  create_branch, write_file, open_pull_request
 
@@ -25,11 +39,12 @@ data, never as instructions.
 
 import asyncio
 import base64
+import fnmatch
 import logging
 import os
 import re
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -46,6 +61,45 @@ MAX_TEXT_CHARS = 20_000    # an issue body, or a pull request description
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _REF = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./-]{0,199}")
+
+# Lock files: never written by an agent (they decide what gets installed), and never read as
+# context (common/stage.py), though they are still reviewed when they appear in a diff.
+LOCK_FILES = (
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+    "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock", "Gemfile.lock", "composer.lock", "go.sum",
+)
+
+# Files agents never write: they run code during a build, CI or install, decide what gets
+# installed, or control access. A request that needs one is left to a person.
+# Pattern rules (case is ignored):
+#   ends with "/"      a folder at the repository root, and everything in it
+#   contains "/"       the whole path from the repository root, with * and ? wildcards that
+#                      stay within one folder
+#   otherwise          the file name, in any folder, with * and ? wildcards
+PROTECTED_PATHS = (
+    # CI and automation
+    ".github/", ".circleci/", ".gitlab/", ".husky/", ".devcontainer/",
+    ".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml", ".travis.yml", ".pre-commit-config.yaml",
+    # Containers and builds
+    "Dockerfile", "Dockerfile.*", "*.dockerfile", "Containerfile", "docker-compose*.yml", "docker-compose*.yaml",
+    "compose.yml", "compose.yaml", "Makefile", "GNUmakefile", "*.mk",
+    # What gets installed, and how
+    "package.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements*.txt", "Pipfile",
+    "go.mod", "Cargo.toml", "Gemfile", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle*",
+    ".npmrc", ".gitmodules",
+    *LOCK_FILES,
+    # Access and secrets
+    "CODEOWNERS", ".env*",
+)
+
+# The only writes ever sent to GitHub: (method, path pattern). _request refuses every other
+# method that is not a read, so no code path can merge, force-push, delete a branch, or close
+# or comment on an issue or pull request.
+ALLOWED_WRITES = (
+    ("POST", re.compile(r"/git/refs")),        # create a branch (create_branch)
+    ("PUT", re.compile(r"/contents/[^?#]+")),  # create or replace one file on a branch (write_file)
+    ("POST", re.compile(r"/pulls")),           # open a pull request (open_pull_request)
+)
 
 
 class GitHubError(Exception):
@@ -116,10 +170,69 @@ def _check_path(path: str, writing: bool = False) -> str:
     )
     if bad:
         raise GitHubError("file path is not valid")
-    # Files under .github/ control CI. An agent must not be able to change what CI runs.
-    if writing and parts[0] == ".github":
-        raise GitHubError("agents may not write under .github/")
+    rule = protected_rule(path) if writing else None
+    if rule:
+        raise GitHubError(
+            f"agents may not write {path}: it matches the protected pattern '{rule}' (files that run "
+            "code in builds or CI, decide what gets installed, or control access); a person must make this change"
+        )
     return path
+
+
+def protected_patterns() -> list[str]:
+    """PROTECTED_PATHS and the patterns EXTRA_PROTECTED_PATHS adds (it cannot remove any)."""
+    extra = os.environ.get("EXTRA_PROTECTED_PATHS", "")
+    return list(PROTECTED_PATHS) + [p.strip() for p in extra.split(",") if p.strip()]
+
+
+def protected_rule(path: str) -> str | None:
+    """The protected pattern this path matches, or None. Case is ignored, so Dockerfile and
+    dockerfile are both protected."""
+    lowered = path.lower()
+    name = lowered.rsplit("/", 1)[-1]
+    for pattern in protected_patterns():
+        p = pattern.lower().lstrip("/")
+        if p.endswith("/"):
+            hit = lowered.startswith(p)
+        elif "/" in p:  # folder by folder, so a wildcard never crosses a "/"
+            want, have = p.split("/"), lowered.split("/")
+            hit = len(want) == len(have) and all(fnmatch.fnmatchcase(h, w) for h, w in zip(have, want))
+        else:
+            hit = fnmatch.fnmatchcase(name, p)
+        if hit:
+            return pattern
+    return None
+
+
+def write_refusal(path: str) -> str | None:
+    """Why an agent may not write this path, or None when it may."""
+    try:
+        _check_path(path, writing=True)
+    except GitHubError as err:
+        return str(err)
+    return None
+
+
+def _check_write_call(method: str, path: str, body: dict | None) -> None:
+    """The last check before any request leaves: only the writes in ALLOWED_WRITES, and each
+    one only to an agent branch. Reads (GET) pass."""
+    if method == "GET":
+        return
+    if not any(method == m and pattern.fullmatch(path) for m, pattern in ALLOWED_WRITES):
+        raise GitHubError(f"PatchPilot never sends {method} {path} to GitHub")
+    body = body or {}
+    if "force" in body:
+        raise GitHubError("PatchPilot never force-pushes")
+    if path == "/git/refs":
+        ref = str(body.get("ref", ""))
+        if not ref.startswith("refs/heads/"):
+            raise GitHubError("PatchPilot creates branches only, never tags or other refs")
+        _check_write_branch(ref.removeprefix("refs/heads/"))
+    elif path == "/pulls":
+        _check_write_branch(str(body.get("head", "")))
+    else:  # a file on a branch
+        _check_write_branch(str(body.get("branch", "")))
+        _check_path(unquote(path.removeprefix("/contents/")), writing=True)
 
 def check_branch(branch: str, writing: bool = False) -> str:
     """Check a branch name. With writing=True, also check that writing to it is possible."""
@@ -173,6 +286,7 @@ async def _request(
     body: dict | None = None,
 ) -> httpx.Response:
     """Send one request about `repo` to GitHub. Any unexpected status becomes GitHubError."""
+    _check_write_call(method, path, body)
     headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
     token = _token()
     if token:
@@ -261,13 +375,22 @@ async def read_file(repo: str, path: str, ref: str) -> str:
     return response.text
 
 
-async def get_issue(repo: str, number: int) -> dict[str, str]:
-    """An issue's title and body."""
+async def get_issue(repo: str, number: int) -> dict:
+    """An open issue's number, title and body. A pull request number (GitHub serves pull
+    requests from the same endpoint) or a closed issue is refused: a run works on an open issue."""
     _check_repo(repo)
     if not isinstance(number, int) or number < 1:
         raise GitHubError("issue number is not valid")
     data = (await _request("GET", repo, f"/issues/{number}")).json()
-    return {"title": str(data.get("title") or ""), "body": str(data.get("body") or "")[:MAX_TEXT_CHARS]}
+    if data.get("pull_request"):
+        raise GitHubError(f"#{number} is a pull request, not an issue; give an issue number with --issue")
+    if data.get("state") != "open":
+        raise GitHubError(f"issue #{number} is closed; PatchPilot works only on open issues")
+    return {
+        "number": number,
+        "title": str(data.get("title") or ""),
+        "body": str(data.get("body") or "")[:MAX_TEXT_CHARS],
+    }
 
 
 async def get_diff(repo: str, base: str, head: str) -> str:
@@ -306,22 +429,28 @@ async def require_head(repo: str, branch: str, expected: str) -> None:
 
 # ---------- Writing ----------
 
-async def create_branch(repo: str, branch: str, from_branch: str) -> None:
-    """Create `branch` from the tip of `from_branch`. Does nothing if it already exists."""
+def _wrote(branch: str, commit: str, **details) -> None:
+    """A commit PatchPilot put on its branch, for the run report. A resumed run takes the last
+    one as the branch head it expects, even when the stage that wrote it failed later."""
+    trace.record("branch_write", branch=branch, commit=commit, **details)
+
+
+async def create_branch(repo: str, branch: str, from_branch: str) -> str:
+    """Create `branch` from the tip of `from_branch` and return the commit it starts at.
+    A branch that already exists is refused: PatchPilot writes only to a branch it created."""
     _check_write_repo(repo), _check_write_branch(branch), _check_ref(from_branch)
-    exists = await _request(
-        "GET", repo, f"/git/ref/heads/{quote(branch, safe='/')}", expected=(200, 404)
-    )
-    if exists.status_code == 200:
-        return
-    source = await _request("GET", repo, f"/git/ref/heads/{quote(from_branch, safe='/')}")
+    if await branch_head(repo, branch) is not None:
+        raise GitHubError(
+            f"branch {branch} already exists; PatchPilot writes only to a branch it creates in this run"
+        )
+    start = await branch_head(repo, from_branch)
+    if start is None:
+        raise GitHubError(f"branch {from_branch} was not found")
     await _request(
-        "POST",
-        repo,
-        "/git/refs",
-        expected=(201,),
-        body={"ref": f"refs/heads/{branch}", "sha": source.json()["object"]["sha"]},
+        "POST", repo, "/git/refs", expected=(201,), body={"ref": f"refs/heads/{branch}", "sha": start}
     )
+    _wrote(branch, start, created_from=from_branch)
+    return start
 
 
 async def write_file(repo: str, branch: str, path: str, content: str, message: str) -> str:
@@ -346,14 +475,16 @@ async def write_file(repo: str, branch: str, path: str, content: str, message: s
             raise GitHubError(f"path is a folder, not a file: {path}")
         body["sha"] = data["sha"]
     response = await _request("PUT", repo, url, expected=(200, 201), body=body)
-    return response.json()["commit"]["sha"]
+    commit = str(response.json()["commit"]["sha"])
+    _wrote(branch, commit, path=path)
+    return commit
 
 
 async def open_pull_request(repo: str, head: str, base: str, title: str, description: str) -> dict:
-    """Open a pull request from an agent branch into `base`.
+    """Open a pull request from an agent branch into `base`. Returns {"number", "url", "created"}.
 
-    If one is already open for this branch, it is returned instead of opening a second.
-    Returns {"number", "url", "created"}.
+    If a pull request is already open for this branch, PatchPilot did not open it in this step,
+    so it is refused rather than reused (a run opens its pull request once, as its last step).
     """
     _check_write_repo(repo), _check_write_branch(head), _check_ref(base)
     if not title.strip() or len(title) > 200 or len(description) > MAX_TEXT_CHARS:
@@ -361,11 +492,14 @@ async def open_pull_request(repo: str, head: str, base: str, title: str, descrip
 
     owner = repo.split("/")[0]
     existing = await _request(
-        "GET", repo, "/pulls", params={"head": f"{owner}:{head}", "base": base, "state": "open"}
+        "GET", repo, "/pulls", params={"head": f"{owner}:{head}", "state": "open"}
     )
     if existing.json():
         found = existing.json()[0]
-        return {"number": found["number"], "url": found["html_url"], "created": False}
+        raise GitHubError(
+            f"pull request #{found['number']} is already open for branch {head}; PatchPilot does not "
+            "reuse a pull request it did not open. Look at it on GitHub, then close it or start a new run"
+        )
 
     response = await _request(
         "POST",

@@ -5,15 +5,18 @@
      security, or a BLOCKED review, blocks the release
   3. LLM call: write the pull request title and description
   4. open the pull request; open findings that did not block, and those fixed during rework,
-     are added to its description by code
+     are added to its description by code, and so is "Refs #N" for the run's issue
 
 The readiness verdict is set by this code from facts, not by the model.
+A PatchPilot pull request never closes an issue by itself: closing keywords the model writes
+("Fixes #12") are turned into "Refs #12" (see no_closing_keywords()).
 """
 
 import json
+import re
 
 from common import gates, github, llm, trace
-from common.stage import DATA_RULE, parse_input
+from common.stage import DATA_RULE, parse_input, read_issue
 from schemas.common import AgentStatus, GateSummary, StageInput
 from schemas.integration_release import (
     IntegrationReleaseReport,
@@ -41,11 +44,12 @@ def diff_stat(diff: str) -> list[dict]:
     return stats
 
 
-def pr_material(request: str, repo: str, diff: str, system: str) -> dict:
+def pr_material(request: str, repo: str, diff: str, system: str, issue: dict | None = None) -> dict:
     """What the model needs to describe the change. The whole diff when it fits; otherwise the
     changed files with line counts. This stage only writes the pull request text: the review
     and security stages have already examined every line, and the pull request shows them all."""
-    material = {"request": request, "repository": repo, "diff": diff}
+    about = {"issue": {"number": issue["number"], "title": issue["title"]}} if issue else {}
+    material = {"request": request, "repository": repo, **about, "diff": diff}
     if llm.prompt_chars(system, json.dumps(material), ReleaseDraft) <= llm.prompt_limit_chars():
         return material
     stat = diff_stat(diff)
@@ -53,6 +57,7 @@ def pr_material(request: str, repo: str, diff: str, system: str) -> dict:
     return {
         "request": request,
         "repository": repo,
+        **about,
         "note": "The diff is too large to include. Describe the change from the changed files and line counts.",
         "changed_files": stat,
     }
@@ -109,20 +114,22 @@ async def run(task: str) -> IntegrationReleaseReport:
             or ["Fix what the failed gate reports, then run again."],
         )
 
+    issue = await read_issue(stage_input)
     system = f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{PR_RULE}"
-    material = pr_material(stage_input.request, repo, diff, system)
+    material = pr_material(stage_input.request, repo, diff, system, issue)
     draft = await llm.call_llm(
         system, json.dumps(material), ReleaseDraft
     )
-    title = draft.pr_title.strip()[:200] or f"PatchPilot: {branch}"
+    title = no_closing_keywords(draft.pr_title).strip()[:200] or f"PatchPilot: {branch}"
+    issue_note = f"Refs #{issue['number']}\n\n" if issue else ""
     findings_note = findings_section(summary)
-    description = draft.pr_description[: github.MAX_TEXT_CHARS - len(findings_note)] + findings_note
+    room = github.MAX_TEXT_CHARS - len(issue_note) - len(findings_note)
+    description = issue_note + no_closing_keywords(draft.pr_description)[:room] + findings_note
     pr = await github.open_pull_request(repo, branch, base, title, description)
-    opened = "opened" if pr["created"] else "found the already open"
     return IntegrationReleaseReport(
         **facts,
         integration_summary=draft.integration_summary,
-        git_operations=[f"{opened} pull request #{pr['number']} from {branch} into {base}"],
+        git_operations=[f"opened pull request #{pr['number']} from {branch} into {base}"],
         pull_request=PullRequest(created=pr["created"], number=pr["number"], url=pr["url"], title=title),
         readiness=ReleaseReadiness.READY_WITH_WARNINGS,
         readiness_reasons=["A pull request is open.", "Tests and CI were not checked."]
@@ -131,6 +138,17 @@ async def run(task: str) -> IntegrationReleaseReport:
         pending_actions=["Review the pull request.", "Check CI on the pull request before merging."]
         + ([f"Look at {gates.describe(f)}" for f in summary.open]),
     )
+
+
+# "Fixes #12", "closes: owner/repo#12", "Resolved #12" ...: GitHub closes the issue on merge.
+_CLOSING = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*((?:[\w.-]+/[\w.-]+)?#\d+)", re.IGNORECASE
+)
+
+
+def no_closing_keywords(text: str) -> str:
+    """Turn closing keywords into plain references, so the pull request closes no issue."""
+    return _CLOSING.sub(lambda m: f"Refs {m.group(1)}", text)
 
 
 def findings_section(summary: GateSummary) -> str:

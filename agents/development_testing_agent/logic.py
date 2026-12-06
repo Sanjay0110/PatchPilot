@@ -2,11 +2,20 @@
 
   1. read the files the plan names
   2. LLM call: return the full new content of every file to create or change
-  3. check every file, then write them to the work branch, one commit per file
+  3. check every file, then create the work branch and write them, one commit per file
+
+Only the files the plan names may be changed, and never a protected file (common/github.py).
+The model gets that list. An answer that changes any other file is sent back once with the
+refused paths; if it still does, nothing is written.
 
 In a rework round (StageInput.rework) it fixes review and security findings instead: it reads
 the files from the work branch, gets every open finding with the blocking ones first, and
-writes the fixes to the same branch.
+writes the fixes to the same branch. It may change the plan's files and the files changed in
+earlier rounds; a finding that needs any other file is reported as unresolved.
+
+The work branch is created here, and only if it does not exist yet (PatchPilot writes only to
+a branch it created). A resumed run whose earlier try already created it carries on with it,
+once the branch is confirmed to be exactly where PatchPilot left it (expected_head).
 
 Tests are not run: this version cannot execute code. The report says so.
 """
@@ -17,7 +26,17 @@ import logging
 from pydantic import ValidationError
 
 from common import github, llm, trace
-from common.stage import DATA_RULE, MAX_LISTED, MAX_PICKED, parse_input, pick_files, read_files, useful_paths
+from common.stage import (
+    DATA_RULE,
+    MAX_LISTED,
+    MAX_PICKED,
+    issue_task,
+    parse_input,
+    pick_files,
+    read_files,
+    read_issue,
+    useful_paths,
+)
 from schemas.analysis_planning import ImplementationPlan
 from schemas.common import AgentStatus, ReworkRequest, StageInput
 from schemas.development_testing import DevelopmentDraft, DevelopmentResult, FileChange, ImplementationChange
@@ -30,13 +49,22 @@ MAX_CHANGED_FILES = 20
 
 WRITE_RULE = """Return every file you create or change in `files`, each with its complete new content.
 Give whole files, never fragments or diffs. Leave out files you did not change.
-You cannot delete or rename files. Keep the change as small as the plan allows."""
+Change only files listed in `files_you_may_change`: a change to any other file is refused.
+You cannot delete or rename files. Keep the change as small as the plan allows.
+When `issue` is given, the change is for that issue only."""
+
+RETRY_RULE = """Your last answer changed files you may not change. They are listed in
+`refused_in_your_last_answer`, each with the reason. Answer again in full, changing only files
+in `files_you_may_change`. If the task cannot be done without a refused file, leave that file
+out and say in `unresolved_items` what a person must change in it."""
 
 REWORK_RULE = """This is a rework round. Reviewers checked the change already on the work branch and
 found problems, listed in `findings_to_fix` with the most important first. Every finding marked
 "blocking": true must be fixed. Fix the others too where you can do so safely. The files you
 receive are the current versions on the work branch: keep the earlier changes unless a finding
-requires changing them. List every finding you could not fix in `unresolved_items`, with its id."""
+requires changing them. List every finding you could not fix in `unresolved_items`, with its id.
+If a finding can only be fixed in a file that is not in `files_you_may_change`, do not change
+that file: list the finding in `unresolved_items` with its id and "needs a file outside the plan"."""
 
 
 def plan_for_development(previous_result: dict | None) -> dict | None:
@@ -53,14 +81,70 @@ def plan_for_development(previous_result: dict | None) -> dict | None:
     )
 
 
-def files_named_in_plan(previous_result: dict | None, existing: set[str]) -> list[str]:
-    """The existing files the plan points at. The plan came from another agent, so check it."""
+def plan_paths(plan: dict | None) -> list[str]:
+    """Every path the plan names, existing or to be created, in the plan's order."""
     try:
-        plan = ImplementationPlan.model_validate(previous_result)
+        parsed = ImplementationPlan.model_validate(plan)
     except ValidationError:
         return []
-    named = [f.path for f in plan.relevant_files] + [p for step in plan.implementation_plan for p in step.files]
-    return [p for p in dict.fromkeys(named) if p in existing][:MAX_PICKED]
+    named = [f.path for f in parsed.relevant_files] + [p for step in parsed.implementation_plan for p in step.files]
+    cleaned = (p.strip().removeprefix("./").lstrip("/") for p in named)
+    return [p for p in dict.fromkeys(cleaned) if p]
+
+
+def files_named_in_plan(previous_result: dict | None, existing: set[str]) -> list[str]:
+    """The existing files the plan points at. The plan came from another agent, so check it."""
+    return [p for p in plan_paths(previous_result) if p in existing][:MAX_PICKED]
+
+
+def may_change(paths: list[str]) -> list[str]:
+    """Of these paths, the ones an agent may write: valid and not protected."""
+    return [p for p in dict.fromkeys(paths) if github.write_refusal(p) is None]
+
+
+def refused_paths(changes: list[FileChange], allowed: list[str]) -> dict[str, str]:
+    """Each changed path that may not be written, with the reason."""
+    refused = {}
+    for change in changes:
+        reason = github.write_refusal(change.path)
+        if reason is None and change.path not in allowed:
+            reason = "not in files_you_may_change: the plan does not name it"
+        if reason:
+            refused[change.path] = reason
+    return refused
+
+
+def refused_items(refused: dict[str, str]) -> list[str]:
+    return [f"{path}: {reason}" for path, reason in refused.items()]
+
+
+def unique_changes(draft: DevelopmentDraft) -> list[FileChange]:
+    return list({change.path: change for change in draft.files}.values())  # one entry per path
+
+
+async def draft_within(
+    system: str, material: dict, allowed: list[str]
+) -> tuple[DevelopmentDraft, list[FileChange], dict[str, str]]:
+    """The model's changes, kept to the allowed files. An answer that goes outside them is sent
+    back once, with the refused paths and why. Returns the draft, its changes, and the paths
+    still refused (empty when the answer can be written)."""
+    draft = await llm.call_llm(system, json.dumps(material), DevelopmentDraft)
+    changes = unique_changes(draft)
+    refused = refused_paths(changes, allowed)
+    if not refused:
+        return draft, changes, refused
+    trace.record("paths_refused", answer=1, paths=refused)
+    retry_system = f"{system}\n\n{RETRY_RULE}"
+    again = {**material, "refused_in_your_last_answer": refused}
+    if llm.prompt_chars(retry_system, json.dumps(again), DevelopmentDraft) > llm.prompt_limit_chars():
+        trace.record("paths_refused_not_asked_again", reason="asking again does not fit in the prompt limit")
+        return draft, changes, refused
+    draft = await llm.call_llm(retry_system, json.dumps(again), DevelopmentDraft)
+    changes = unique_changes(draft)
+    refused = refused_paths(changes, allowed)
+    if refused:
+        trace.record("paths_refused", answer=2, paths=refused)
+    return draft, changes, refused
 
 
 def rework_findings(rework: ReworkRequest, detail: str) -> list[dict]:
@@ -86,23 +170,40 @@ async def run(task: str) -> DevelopmentResult:
         return await rework_round(stage_input, stage_input.rework)
 
     base = await github.get_default_branch(repo)
+    issue = await read_issue(stage_input)
     paths = await github.list_files(repo, base)
     existing = set(paths)
     to_read = files_named_in_plan(stage_input.previous_result, existing)
     if not to_read:  # no usable plan: let the LLM choose from the file list
-        to_read = await pick_files(stage_input.request, paths)
+        to_read = await pick_files(issue_task(stage_input.request, issue), paths)
+    named = plan_paths(stage_input.previous_result) or to_read
+    allowed = may_change(named)
+    if not allowed:  # nothing could be written: say so before spending a model call
+        return DevelopmentResult(
+            status=AgentStatus.FAILED,
+            implementation_summary="Nothing was written: the plan names no file PatchPilot may change.",
+            unresolved_items=refused_items({p: github.write_refusal(p) or "" for p in named})
+            or ["The plan names no files to change."],
+        )
 
     material = {
         "request": stage_input.request,
         "repository": repo,
+        "issue": issue,
         "plan": plan_for_development(stage_input.previous_result),
+        "files_you_may_change": allowed,
         "all_file_paths": useful_paths(paths)[:MAX_LISTED],
         "files": await read_files(repo, base, to_read),
     }
-    draft = await llm.call_llm(
-        f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{WRITE_RULE}", json.dumps(material), DevelopmentDraft
-    )
-    changes = list({change.path: change for change in draft.files}.values())  # one entry per path
+    system = f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{WRITE_RULE}"
+    draft, changes, refused = await draft_within(system, material, allowed)
+    if refused:
+        return DevelopmentResult(
+            status=AgentStatus.FAILED,
+            implementation_summary="Nothing was written: the model changed files it may not change, "
+            "also when asked again.",
+            unresolved_items=refused_items(refused) + draft.unresolved_items,
+        )
     if not changes or len(changes) > MAX_CHANGED_FILES:
         return DevelopmentResult(
             status=AgentStatus.FAILED,
@@ -110,7 +211,9 @@ async def run(task: str) -> DevelopmentResult:
             unresolved_items=["The model returned no file changes, or too many to write safely."],
         )
     check_changes(changes)  # before the first write, including the branch itself
-    await github.create_branch(repo, branch, base)
+    if stage_input.expected_head is None:
+        await github.create_branch(repo, branch, base)  # refused if the branch already exists
+    # Otherwise an earlier try of this run created the branch, and its head was checked above.
     return await write_changes(repo, branch, changes, existing, draft)
 
 
@@ -119,11 +222,13 @@ async def rework_round(stage_input: StageInput, rework: ReworkRequest) -> Develo
     the default branch, so the changes of earlier rounds are kept."""
     repo, branch = stage_input.repo, stage_input.branch
     base = await github.get_default_branch(repo)
+    issue = await read_issue(stage_input)
     on_branch = set(await github.list_files(repo, branch))
     on_base = set(await github.list_files(repo, base))
     named = rework.changed_files + [f.file for f in rework.findings if f.file]
     to_read = [p for p in dict.fromkeys(named) if p in on_branch][:MAX_PICKED]
     files = await read_files(repo, branch, to_read)
+    allowed = may_change(plan_paths(rework.plan) + rework.changed_files)
 
     system = f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{WRITE_RULE}\n\n{REWORK_RULE}"
     material = {}
@@ -133,20 +238,31 @@ async def rework_round(stage_input: StageInput, rework: ReworkRequest) -> Develo
         material = {
             "request": stage_input.request,
             "repository": repo,
+            "issue": issue,
             "round": f"{rework.round} of {rework.max_rounds}",
             "plan": plan_for_development(rework.plan),
             "findings_to_fix": rework_findings(rework, detail),
+            "files_you_may_change": allowed,
             "files": files,
         }
         if llm.prompt_chars(system, json.dumps(material), DevelopmentDraft) <= llm.prompt_limit_chars():
             break
     trace.record("rework_material", round=rework.round, findings=len(rework.findings),
                  blocking=sum(f.blocking for f in rework.findings), detail=detail, files_read=list(files))
-    draft = await llm.call_llm(system, json.dumps(material), DevelopmentDraft)
+    draft, changes, refused = await draft_within(system, material, allowed)
 
-    changes = list({change.path: change for change in draft.files}.values())
+    # In a rework round, nothing written is not a failure of the run: review and security check
+    # the branch again, and the gates decide. What was refused is listed for a person.
+    if refused:
+        return DevelopmentResult(
+            status=AgentStatus.COMPLETED,
+            implementation_summary=draft.implementation_summary,
+            branch=branch,
+            unresolved_items=draft.unresolved_items
+            + [f"Rework round {rework.round}: nothing was written, the model changed files it may not change."]
+            + refused_items(refused),
+        )
     if not changes or len(changes) > MAX_CHANGED_FILES:
-        # Not a failure of the run: review and security check the branch again, and the gates decide.
         return DevelopmentResult(
             status=AgentStatus.COMPLETED,
             implementation_summary=draft.implementation_summary,

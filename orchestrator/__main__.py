@@ -5,8 +5,9 @@
 
 Options:
   --scope NAME     run exactly this scope instead of letting the LLM decide
-  --branch NAME    the branch to review, or the work branch to write to
-  --issue N        an issue number the request is about
+  --branch NAME    an existing branch to review (read-only scopes only: a run that writes always
+                   creates its own branch, patchpilot/<run id>)
+  --issue N        an open issue the run is about; every stage reads it
   --allow-write    let the run change the repository (commit to a work branch, open a pull request)
   --max-rework N   most rework rounds when review or security block (default 2; 0 turns it off)
   --resume ID      continue a saved run from where it stopped; a blocked run gets one more rework
@@ -44,8 +45,8 @@ if __name__ == "__main__":
         choices=[scope.value for scope in STAGES],
         help="run exactly this scope instead of letting the LLM decide",
     )
-    parser.add_argument("--branch", help="the branch to review, or the work branch to write to")
-    parser.add_argument("--issue", type=int, help="an issue number the request is about")
+    parser.add_argument("--branch", help="an existing branch to review (read-only scopes only)")
+    parser.add_argument("--issue", type=int, help="an open issue the run is about")
     parser.add_argument("--allow-write", action="store_true", help="let the run change the repository")
     parser.add_argument(
         "--max-rework",

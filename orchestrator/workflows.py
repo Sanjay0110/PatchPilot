@@ -176,6 +176,15 @@ def build_input(
     )
 
 
+def failed_reason(result) -> str:
+    """The run's error when an agent reports FAILED: its own summary and first unresolved items,
+    so the person sees why (for example, which files were refused) without opening the report."""
+    summary = next((str(getattr(result, f)) for f in ("implementation_summary", "summary", "integration_summary")
+                    if getattr(result, f, None)), "")
+    items = [str(i) for i in getattr(result, "unresolved_items", [])[:3]]
+    return " ".join(["agent reported FAILED:", summary, *items]).strip()[:800]
+
+
 async def run_stage(
     http: httpx.AsyncClient, name: str, card: AgentCard, stage_input: StageInput, run_id: str
 ) -> StageOutcome:
@@ -187,7 +196,7 @@ async def run_stage(
         return StageOutcome("failed", error=str(err), steps=err.steps)
     # The call worked, but the agent may report that the work did not. Keep its report.
     if result.status == AgentStatus.FAILED:
-        return StageOutcome("failed", result, "agent reported FAILED", steps)
+        return StageOutcome("failed", result, failed_reason(result), steps)
     if result.status == AgentStatus.BLOCKED:
         return StageOutcome("blocked", result, "agent reported BLOCKED", steps)
     log.info("stage %s completed", name)
@@ -314,7 +323,13 @@ async def _start(
         # Writing is never decided by the LLM alone: the caller must have allowed it.
         if not allow_write:
             raise ValueError(f"Scope '{scope.value}' changes the repository; allow it with --allow-write")
-        branch = branch or new_branch_name(recorder.run_id)
+        if branch is not None:
+            # PatchPilot writes only to a branch it creates in this run, never to one given to it.
+            raise ValueError(
+                f"Scope '{scope.value}' writes to a new branch of its own ({new_branch_name(recorder.run_id)}); "
+                "leave out --branch, which is only for reviewing an existing branch"
+            )
+        branch = new_branch_name(recorder.run_id)
     recorder.planned(repo, scope.value, names, branch)
     await _loop(recorder, request, repo, branch, issue, names, REWORK.get(scope), LoopState(rounds_allowed=rounds))
 

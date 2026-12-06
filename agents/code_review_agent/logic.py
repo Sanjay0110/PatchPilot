@@ -10,6 +10,7 @@ only new problems are listed as findings (see common/gates.py).
 
 from common.stage import (
     DATA_RULE,
+    ISSUE_RULE,
     merged_findings,
     merged_texts,
     merged_verdicts,
@@ -58,4 +59,4 @@ async def run(task: str) -> CodeReviewReport:
         "previous_report": stage_input.previous_result,
         **recheck,
     }
-    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}{rule}", CodeReviewReport, merge)
+    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{ISSUE_RULE}{rule}", CodeReviewReport, merge)
