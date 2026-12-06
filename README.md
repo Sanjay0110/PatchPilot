@@ -122,8 +122,8 @@ it, and opens a pull request if nothing blocks it. It never writes to your defau
 
 | # | Agent | What it does | Writes to GitHub |
 |---|---|---|---|
-| 1 | **Analysis & planning** | Reads the repository (and the issue, if given) and writes an implementation plan | nothing |
-| 2 | **Development** | Writes the code the plan describes, as complete files | commits on the work branch |
+| 1 | **Analysis & planning** | Reads the repository (and the whole issue, if given) and writes an implementation plan that names every file to change | nothing |
+| 2 | **Development** | Creates the work branch and writes the code the plan describes, as complete files, to the files the plan named only | the work branch and its commits |
 | 3 | **Code review** | Reviews the changes for bugs and quality problems | nothing |
 | 4 | **Security** | Checks the changes for security problems | nothing |
 | 5 | **Integration & release** | Checks the gates and opens the pull request | the pull request |
@@ -155,7 +155,8 @@ request needs and passes the work from one to the next.
 2. **Check the agents.** If an agent the scope needs is down, the run stops before any model
    tokens are spent.
 3. **Run the stages in order.** Each stage gets your request, the repository, the work branch
-   and the report of the stage before it.
+   and the report of the stage before it. With `--issue`, every stage also reads that issue and
+   keeps the work to it.
 4. **Check the gates.** After code review and security, plain code checks their findings. A
    critical or high finding blocks the pull request.
 5. **Rework if needed.** Blocking findings go back to development to be fixed, and review and
@@ -173,7 +174,7 @@ work around one model call:
 2. **Think:** send that material to the model as data. The reply must match a fixed schema and
    is checked; an invalid reply is retried.
 3. **Apply** (development and release only): write the result to GitHub as commits or a pull
-   request.
+   request. Code checks every write first (see [What PatchPilot will never do](#what-patchpilot-will-never-do)).
 
 ### The rework loop
 
@@ -220,7 +221,7 @@ For safety, a resume is refused when:
 
 - someone else has pushed to the work branch since PatchPilot last wrote to it (this check also
   runs before every write in a normal run);
-- the run wrote to a branch it did not create (`--branch`);
+- the run's branch is not the one PatchPilot created for it;
 - the same run is already being resumed (a `resume.lock` file is in its report folder);
 - the saved report comes from a version of PatchPilot it cannot read.
 
@@ -287,10 +288,14 @@ prompts unless you set `RUN_REPORT_DETAIL=full`.
 
 ### The pull request
 
-The release stage writes the title and description. Below the description, code adds:
+The release stage writes the title and description. Code adds:
 
+- **`Refs #N`** at the top, when the run was about an issue;
 - **Open findings (not blocking):** what reviewers found that did not stop the pull request;
 - **Fixed during review rounds:** what the rework loop fixed.
+
+A PatchPilot pull request never closes an issue by itself: if the model writes "Fixes #42", code
+turns it into "Refs #42". Whoever merges decides whether the issue is done.
 
 ---
 
@@ -328,6 +333,9 @@ docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scop
 ```bash
 docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --issue 42 --scope plan "Plan a fix for this issue"
 ```
+
+The issue must be open, and must be an issue, not a pull request. Every stage reads it, so the
+whole run stays on that issue.
 
 **"Review my branch."**
 
@@ -443,6 +451,8 @@ LLM_CHARS_PER_TOKEN=4                       # see below
 | `GITHUB_TOKEN` | empty | See [Create a GitHub token](#create-a-github-token). Without it: public repositories, read-only. |
 | `GITHUB_BRANCH_PREFIX` | `patchpilot/` | Agents write only to branches that start with this. |
 | `GITHUB_API_URL` | `https://api.github.com` | The GitHub API address. |
+| `EXTRA_PROTECTED_PATHS` | empty | More files agents may never write, comma-separated, added to the [built-in list](#what-patchpilot-will-never-do). `infra/` is a folder at the root, `scripts/*.sh` the `.sh` files directly in `scripts/`, `*.tf` a file name in any folder. |
+| `ISSUE_EXCERPT_CHARS` | `1500` | With `--issue`: how much of the issue the stages after planning get. Planning reads all of it, and the plan carries its requirements on. |
 
 **Rework and reports**
 
@@ -504,8 +514,8 @@ With Docker, start it as `docker compose run --rm orchestrator ...`; without Doc
 | `REQUEST` | yes | What you want, in plain language |
 | `--repo` | yes | `https://github.com/owner/repo` or `owner/repo`. Other hosts are refused. |
 | `--scope` | no | `plan`, `code_review`, `security`, `review_and_security`, `plan_develop` or `full`. Without it, PatchPilot chooses. |
-| `--branch` | no | The branch to review. For writing scopes, the work branch (it must start with `GITHUB_BRANCH_PREFIX`); without it a new one is created. |
-| `--issue` | no | A GitHub issue number for the planning agent to read |
+| `--branch` | no | An existing branch to review, with the read-only scopes. Not accepted with `plan_develop` or `full`: a run that writes always creates its own branch, `patchpilot/<run id>`. |
+| `--issue` | no | An open issue the run is about. Every stage reads it; the pull request refers to it. |
 | `--allow-write` | no | Allow commits and a pull request. Writing is never decided by the model alone. |
 | `--max-rework` | no | Most rework rounds for this run (default 2). `0` turns the loop off. |
 | `--resume` | no | Continue a saved run by its run id (see [Resuming a run](#resuming-a-run)). Use it instead of `REQUEST`, `--repo`, `--scope`, `--branch` and `--issue`. |
@@ -540,6 +550,12 @@ With Docker, start it as `docker compose run --rm orchestrator ...`; without Doc
 | GitHub `403` or rate-limit errors | Without a token, GitHub allows about 60 requests an hour. Set `GITHUB_TOKEN`. |
 | Outcome `blocked`, no pull request | Working as designed: a critical or high finding is still open. The pending list and `report.md` show which. `--resume RUN_ID --allow-write` gives it one more rework round. |
 | `branch ... has changed since PatchPilot last wrote to it` | Someone pushed to the work branch. PatchPilot will not write to a branch it no longer controls; start a new run. |
+| `Scope '...' writes to a new branch of its own ...; leave out --branch` | Writing scopes always create their own branch. Use `--branch` only to review an existing branch. |
+| `branch ... already exists; PatchPilot writes only to a branch it creates` | A branch with the run's name is already there. Start a new run, which gets a new id and branch. |
+| `pull request #N is already open for branch ...` | Someone opened a pull request from PatchPilot's branch. Look at it on GitHub, close it, or start a new run. |
+| `agents may not write ...: it matches the protected pattern ...` | The change needs a protected file (CI, Docker, build, dependencies, access). A person must make that change. |
+| `#N is a pull request, not an issue` / `issue #N is closed` | `--issue` takes an open issue only. |
+| Development `FAILED`: "the plan names no file PatchPilot may change" or "changed files it may not change" | The plan pointed only at protected files, or the model kept changing files the plan did not name. The error names the files; nothing was written. Name the files in your request, or make that change yourself. |
 | `has finished (outcome ...); there is nothing to resume` | Only failed, stopped or blocked runs can be resumed. |
 | `this run is already being resumed ...` | Another resume of the run is going on. If none is, delete the `resume.lock` file named in the message. |
 | `the saved report of run ... could not be read` | The run was saved by a version of PatchPilot this one cannot read. Start a new run. |
@@ -555,11 +571,42 @@ With Docker, start it as `docker compose run --rm orchestrator ...`; without Doc
 - [ ] Use a strong, private `A2A_SERVICE_TOKEN`.
 - [ ] Read every pull request in full before merging. Never merge automatically.
 
-**What PatchPilot does to keep you safe:**
+### What PatchPilot will never do
 
-- **Writing needs your permission.** Scopes that change code need `--allow-write`. Writes go only
-  to branches starting with `GITHUB_BRANCH_PREFIX`, never to `.github/` (so agents cannot change
-  CI), and every file is checked before the first write.
+These rules are enforced in code ([common/github.py](common/github.py)), not asked of the model.
+Whatever the model writes, the only things a run can leave in your repository are **one new
+branch, its commits, and one pull request.**
+
+- **Only three kinds of write exist.** Create a branch, write a file on it, open a pull request
+  from it. Every other call that changes something is refused before it leaves, so PatchPilot
+  cannot merge, force-push, delete a branch, create tags, or close or comment on any issue or
+  pull request.
+- **Only its own branch.** A run that writes creates a new branch named after the run
+  (`patchpilot/<run id>`) and refuses one that already exists. Before each later write it checks
+  the branch is still at the commit it last wrote. It never writes to your default branch.
+- **Only its own pull request.** If a pull request is already open from its branch, PatchPilot
+  stops instead of reusing it.
+- **Only the files the plan named.** Development may change only the files the plan lists. If the
+  model changes any other file, it is asked once more; if it still does, nothing is written.
+- **Never protected files.** Files that run code in builds or CI, decide what gets installed, or
+  control access are never written:
+  - CI: `.github/`, `.circleci/`, `.gitlab/`, `.husky/`, `.devcontainer/`, `.gitlab-ci.yml`,
+    `Jenkinsfile`, `azure-pipelines.yml`, `.travis.yml`, `.pre-commit-config.yaml`
+  - Containers and builds: `Dockerfile*`, `*.dockerfile`, `Containerfile`, `docker-compose*`,
+    `compose.yml`, `Makefile`, `*.mk`
+  - Dependencies: `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`, `requirements*.txt`,
+    `Pipfile`, `go.mod`, `Cargo.toml`, `Gemfile`, `pom.xml`, `build.gradle*`, `settings.gradle*`,
+    `.npmrc`, `.gitmodules`, and every lock file
+  - Access and secrets: `CODEOWNERS`, `.env*`
+
+  Add your own with `EXTRA_PROTECTED_PATHS`; the built-in ones cannot be removed. A request that
+  needs one of these files is left to you, and the plan says so.
+- **Never closes an issue.** Pull requests say `Refs #N`, never `Fixes #N`.
+
+### What else keeps you safe
+
+- **Writing needs your permission.** Scopes that change code need `--allow-write`, and every file
+  is checked before the first write.
 - **The model never holds your token.** Only agent code reads `GITHUB_TOKEN`; it never goes into
   a prompt, a message between agents, or the orchestrator.
 - **Untrusted text stays data.** Repository files, diffs, issues and earlier reports go to the
@@ -599,6 +646,11 @@ passes, and what the report says happened.
 | Retries only where they are safe | Model calls and GitHub reads are retried; writes never are, because repeating a write could duplicate a branch, commit or pull request. |
 | Every run leaves a report | A run that ends without a pull request must say exactly why. |
 | Runs can be resumed, but only on PatchPilot's own branch | A failed or blocked run continues from its saved report instead of starting over. Before every write, PatchPilot checks the branch is still at the commit it last wrote, so it never builds on changes it did not make. |
+| A run leaves only a new branch, its commits and one pull request | The repository must stay clean: everything else a person owns. The three allowed writes are a list in code, so merging, force-pushing, deleting or commenting cannot happen through any code path, whatever the model writes. |
+| A writing run always creates its own branch | Writing to an existing branch, even one with PatchPilot's prefix, could mix PatchPilot's commits into someone's work. `--branch` is for reviewing only. |
+| Development changes only the files the plan named | The plan is reviewed before code is written; a change that drifts beyond it is refused rather than trusted. The model is asked once more, since small models sometimes touch an extra file by mistake. |
+| Build, CI, dependency and access files are never written | They run code or decide what is installed, so a wrong change there does harm before anyone reviews it. These changes are left to a person. |
+| An issue focuses the whole run | Every stage reads it, so planning, coding and review all judge the work against the same issue. Pull requests refer to it but never close it: a person decides when it is done. |
 
 ---
 
@@ -684,8 +736,9 @@ loop, add a rule to `REWORK` in the same file.
 
 Next:
 
-- Stricter write guardrails: only files the plan named, protected build and access files, never
-  reusing a branch or pull request PatchPilot did not create, and a `--dry-run` mode
+- A `--dry-run` mode: every stage runs, nothing is written to GitHub, and the would-be branch,
+  commits and pull request go into the run report
+- A full scan of the repository, in batches, when there is no issue
 
 Later:
 - Sandbox containers that run the repository's tests before code review
