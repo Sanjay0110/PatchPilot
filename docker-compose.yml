@@ -1,5 +1,6 @@
 # PatchPilot: five agents and the orchestrator, each in its own container.
 #
+#   ./start                             first time: setup questions, start, check (start.ps1 on Windows)
 #   docker compose up -d --build        build the image and start the five agents
 #   docker compose run --rm orchestrator --repo https://github.com/owner/repo "your request"
 #   docker compose logs -f security     watch one agent's log
@@ -12,7 +13,9 @@
 x-service: &service
   build: .
   image: patchpilot:local
-  env_file: .env                  # secrets and model settings; never copied into the image
+  env_file:                       # secrets and model settings; never copied into the image
+    - path: .env
+      required: false             # without it, PatchPilot starts and says how to set it up
   networks: [patchpilot]
   extra_hosts:
     - "host.docker.internal:host-gateway"   # lets a container reach a model running on your machine

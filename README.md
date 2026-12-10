@@ -7,8 +7,11 @@ change, writes it, reviews it, checks it for security problems and opens a pull 
 
 - **Five specialised agents**, each a small service, talking over the open
   [A2A (Agent2Agent) protocol](https://a2a-protocol.org).
-- **Any OpenAI-compatible model:** a hosted provider, or a local server such as Ollama,
-  LM Studio, vLLM or MLX. Small local models (7k-token context) are supported.
+- **Claude, OpenAI, Hugging Face's open models, Ollama, or any OpenAI-compatible server**
+  (LM Studio, vLLM, MLX, ...), and **a different model for each stage** if you like. Small
+  local models (7k-token context) are supported.
+- **Watch the agents work:** while a run goes on, each hand-off between the orchestrator and an
+  agent is shown on screen as it happens.
 - **Safe by design:** the model drafts; plain code decides what is written and whether a pull
   request may open. Writing needs your explicit permission.
 - **Reviewed before it ships:** blocking review or security findings go back to development to
@@ -18,87 +21,120 @@ change, writes it, reviews it, checks it for security problems and opens a pull 
   where it left off with `--resume <run id>`.
 
 > **Status: early prototype.** Tested end to end against real GitHub with a small
-> (4-billion-parameter) local model, including the rework loop. Agents do not yet run tests;
-> see [Limitations](#limitations).
+> (4-billion-parameter) local model, including the rework loop. The hosted providers are tested
+> against recorded answers in each provider's own format; `--check` tests yours in a minute.
+> Agents do not yet run tests; see [Limitations](#limitations).
 
 ---
 
 ## Contents
 
 1. [Quick start](#quick-start)
-2. [How it works](#how-it-works)
-3. [What you get back](#what-you-get-back)
-4. [Choosing what to run](#choosing-what-to-run)
-5. [Configuration](#configuration)
-6. [Running without Docker](#running-without-docker)
-7. [Command-line reference](#command-line-reference)
-8. [Troubleshooting](#troubleshooting)
-9. [Security](#security)
-10. [Design decisions](#design-decisions)
-11. [Project layout](#project-layout)
-12. [Extending PatchPilot](#extending-patchpilot)
-13. [Limitations](#limitations)
-14. [Roadmap](#roadmap)
+2. [Model providers](#model-providers)
+3. [How it works](#how-it-works)
+4. [What you get back](#what-you-get-back)
+5. [Choosing what to run](#choosing-what-to-run)
+6. [Configuration](#configuration)
+7. [Running without Docker](#running-without-docker)
+8. [Command-line reference](#command-line-reference)
+9. [Troubleshooting](#troubleshooting)
+10. [Security](#security)
+11. [Design decisions](#design-decisions)
+12. [Project layout](#project-layout)
+13. [Extending PatchPilot](#extending-patchpilot)
+14. [Limitations](#limitations)
+15. [Roadmap](#roadmap)
 
 ---
 
 ## Quick start
 
-This takes about ten minutes with Docker. The commands work in a terminal on macOS, Linux and
-Windows (PowerShell).
+About ten minutes. The commands work in a terminal on macOS, Linux and Windows (PowerShell).
 
 ### 1. Check what you need
 
 | You need | Why |
 |---|---|
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/), or Docker with Compose v2 | Runs the five agents and the orchestrator |
-| An OpenAI-compatible model endpoint | Does the thinking. A hosted API key, or a local model server |
-| A GitHub token *(only for changes)* | Reading a public repository needs no token. Writing commits and opening pull requests does: see [Create a GitHub token](#create-a-github-token) |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/), or Docker with Compose 2.24 or newer | Runs the five agents and the orchestrator |
+| A model: a **Claude** or **OpenAI** key, a **Hugging Face** token with credits, or **Ollama** on your machine (free) | Does the thinking. See [Model providers](#model-providers) |
+| Python 3.9 or newer *(optional)* | For the setup questions in step 3. Without it, edit `.env` by hand |
+| A GitHub token *(optional at first)* | Reading a public repository needs none, but GitHub then allows only 60 calls an hour. Writing needs one: see [Create a GitHub token](#create-a-github-token) |
 
-### 2. Get the code and create your settings file
+### 2. Get the code
 
 ```bash
 git clone https://github.com/Sanjay0110/PatchPilot.git
 cd PatchPilot
-cp .env.example .env
 ```
 
-### 3. Fill in four settings
+**The short way:** `./start` (on Windows: `.\start.ps1`) does steps 3 and 4 for you: it asks the
+setup questions the first time, starts the agents, and runs the check. Run it again any time.
 
-Open `.env` and set these four values. Everything else can stay as it is for now.
+### 3. Answer a few questions
+
+```bash
+python3 configure.py
+```
+
+(On Windows, use `python` instead of `python3`.) It asks which provider and model you want,
+checks your key with the provider's free model list, creates the agents' shared secret, and
+writes `.env`, readable only by you. You can set up more than one provider and give each stage
+its own model.
+
+**By hand instead:** copy `.env.example` to `.env` and set three lines, for example:
 
 ```dotenv
-LLM_BASE_URL=https://api.openai.com/v1      # your provider's URL, ending at /v1
-LLM_API_KEY=your-api-key                    # its key (any text for a local server)
-LLM_MODEL=your-model-name                   # the model name, exactly as the provider spells it
-A2A_SERVICE_TOKEN=paste-a-random-secret     # a shared secret between the services
+MODEL=anthropic:claude-sonnet-5-5           # provider:model, for every stage
+ANTHROPIC_API_KEY=your-key                  # the key for that provider
+A2A_SERVICE_TOKEN=paste-a-random-secret     # make one with the command below
 ```
-
-Create the random secret with:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-(On Windows, use `python` instead of `python3`.) Using a model on your own machine or network?
-See [Using a local model](#using-a-local-model).
-
-### 4. Start the agents
+### 4. Start the agents and check the setup
 
 ```bash
 docker compose up -d --build
-docker compose ps
+docker compose run --rm orchestrator --check
 ```
 
-`docker compose ps` should list five services as running: `analysis-planning`,
-`development-testing`, `code-review`, `security` and `integration-release`.
+`--check` shows which providers are ready and which model each stage uses, sends one tiny
+request to each model, and checks that the five agents are running with these settings. It
+ends with `All good`, or with a list of exactly what to fix.
+
+**Started before setting up?** That is fine: the agents start anyway, wait, and say they are
+not set up yet (no restart loop). `--check`, and every run, then says: *PatchPilot is not set up
+yet. Run python3 configure.py*. After that, `docker compose up -d` picks up the new settings.
 
 ### 5. Run your first request
 
 This one only reads, so it needs no GitHub token. Replace the repository with any public one:
 
 ```bash
-docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope plan "Plan adding input validation to the main entry point"
+docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope review_and_security "Review the login code"
+```
+
+While it runs, you see the agents hand work to each other:
+
+```
+PatchPilot                     run 3f9a1c2e   repo owner/repo
+Providers                      anthropic          ready   https://api.anthropic.com
+Stages                         scope, planning, development, review, security, release   anthropic:claude-sonnet-5-5
+Scope                          review_and_security (set with --scope)
+
+orchestrator → code review     Review the login code
+  code review                  asking anthropic:claude-sonnet-5-5 which files matter (5,210 characters)
+  code review                  picked 4 of 63 files
+  code review                  read 4 files (18,422 characters)
+  code review                  asking anthropic:claude-sonnet-5-5 for the report (26,031 characters)
+  code review                  answer from anthropic:claude-sonnet-5-5 in 21.4s, 6,910 tokens in, 1,204 out
+code review → orchestrator     COMPLETED, decision: APPROVED_WITH_COMMENTS, 2 findings (1 medium, 1 low)
+
+orchestrator → security        Review the login code, with the code review report
+  ...
+Done                           outcome: needs_attention   report: runs/20261211-103149-3f9a1c2e
 ```
 
 When it finishes, PatchPilot prints a JSON summary, and a readable report appears in the
@@ -113,6 +149,38 @@ docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scop
 
 PatchPilot creates a work branch named `patchpilot/<run id>`, commits the change there, reviews
 it, and opens a pull request if nothing blocks it. It never writes to your default branch.
+
+---
+
+## Model providers
+
+Choose a model with `MODEL=provider:model`. Each provider has its own key (and, where needed,
+address) in `.env`, so several can sit side by side; set up only the ones you want.
+
+| Provider | `MODEL=` | Settings | Good to know |
+|---|---|---|---|
+| **Claude** (Anthropic) | `anthropic:claude-sonnet-5-5` | `ANTHROPIC_API_KEY` | Uses Claude's own API. Others: `claude-opus-5-5` (strongest), `claude-haiku-5-5` (fastest, cheapest). |
+| **OpenAI** | `openai:gpt-6.2-sol` | `OPENAI_API_KEY` | Others: `gpt-6.2-astra` (strongest), `gpt-6-luna` (cheapest). |
+| **Hugging Face** (open models) | `huggingface:openai/gpt-oss-120b` | `HF_TOKEN` | Qwen, DeepSeek, Llama, gpt-oss and more, behind one token with the "Make calls to Inference Providers" permission. **Free accounts have no monthly credits**: PRO or bought credits are needed. Add `:fastest` or `:cheapest` to the model to choose the host. |
+| **Ollama** (your machine, free) | `ollama:<model you pulled>` | none | Start Ollama with `OLLAMA_CONTEXT_LENGTH=16384` (its default context is small) and set `OLLAMA_CONTEXT_TOKENS=16384`. PatchPilot notices when Ollama silently cuts a prompt that is too long. |
+| **Any OpenAI-compatible server** | `openai_compatible:<model>` | `LLM_BASE_URL`, `LLM_API_KEY` | LM Studio, vLLM, llama.cpp, MLX, or a hosted service. See [Using a local model](#using-a-local-model). |
+| **More such servers, by a name you choose** | `lmstudio:<model>` | `LMSTUDIO_BASE_URL`, `LMSTUDIO_API_KEY` (optional) | Any name of lowercase letters, digits and `_`, with its own settings `<NAME>_...`. |
+
+The suggested model names were checked on the providers' own pages on 11 December 2026; any
+model a provider offers works. `docker compose run --rm orchestrator --check` tells you if a
+name is wrong, with the closest names it knows.
+
+- **Hosted providers need only the key.** Their address is built in; `ANTHROPIC_BASE_URL`,
+  `OPENAI_BASE_URL` or `HF_BASE_URL` change it, for example for a company proxy.
+- **Reply length:** the longest reply defaults to 16,000 tokens for Claude and OpenAI, 8,000 for
+  Hugging Face and 2,000 for local servers. Change it with `<PROVIDER>_MAX_TOKENS`, for example
+  `ANTHROPIC_MAX_TOKENS`, `OPENAI_MAX_TOKENS`, `HF_MAX_TOKENS`, `OLLAMA_MAX_TOKENS` or
+  `LLM_MAX_TOKENS`. When a reply hits the limit, PatchPilot stops and names the setting to raise.
+- **Before any work, every run checks every stage's model:** that its provider is set up, that
+  the model name exists, and that the agents run with the settings `.env` holds now. A problem
+  stops the run at once with the exact line to fix. Providers no stage uses are never checked,
+  so they cannot get in the way.
+- **A different model per stage:** see [A different model per stage](#a-different-model-per-stage).
 
 ---
 
@@ -171,10 +239,23 @@ The model never calls tools and never sees your GitHub token. Each agent's own c
 work around one model call:
 
 1. **Fetch:** read what the model needs from GitHub: a diff, or files picked for the request.
-2. **Think:** send that material to the model as data. The reply must match a fixed schema and
-   is checked; an invalid reply is retried.
+   Only the file-choosing call sees the whole file list (grouped by folder, and shortened to fit
+   a small model); the later calls get the chosen files and the files next to them. Security
+   reads the files the code review just read, instead of choosing again.
+2. **Think:** send that material to the model as data. Values go as compact JSON; code goes as
+   plain text between markers that carry a random id for each message, so a file cannot end its
+   block early and pose as instructions. Every stage after planning also gets a short **task
+   brief** from the plan (goal, requirements with acceptance criteria, approach, files), so
+   review and security check the change against what it was meant to do. The reply must match a
+   fixed schema and is checked; an invalid reply is retried, told which fields were wrong.
 3. **Apply** (development and release only): write the result to GitHub as commits or a pull
-   request. Code checks every write first (see [What PatchPilot will never do](#what-patchpilot-will-never-do)).
+   request. Development answers with **edits** ("replace this exact excerpt with that") for
+   existing files and whole files only for new ones; code applies the edits, and an edit that
+   does not match exactly once goes back to the model once. Code checks every write first (see
+   [What PatchPilot will never do](#what-patchpilot-will-never-do)).
+
+The prompts say what each agent is given, what it cannot do (run code or tests, open other
+files, use tools), and who uses its answer next. No agent is asked to claim it ran anything.
 
 ### The rework loop
 
@@ -215,7 +296,9 @@ docker compose run --rm orchestrator --resume 3f9a1c2e --allow-write
 
 The request, repository, scope, branch and issue come from the saved run, so leave them out.
 Writing still needs `--allow-write`. The run keeps its id, branch and report folder; the report
-gains an **Attempts** table, and stages run again are marked "attempt 2" and so on.
+gains an **Attempts** table, and stages run again are marked "attempt 2" and so on. A resume
+that cannot start (a setting is missing, the agents are down) is listed there with its error,
+but changes nothing else: fix the cause and resume again from the same point.
 
 For safety, a resume is refused when:
 
@@ -381,7 +464,7 @@ the Docker image. **After changing `.env`, restart the agents:** `docker compose
 | `LLM_BASE_URL` | Your provider's URL, ending at `/v1`, for example `https://api.openai.com/v1`. Do not add `/chat/completions`. |
 | `LLM_API_KEY` | Your provider's key. A local server that needs none accepts any text. |
 | `LLM_MODEL` | The model name exactly as the provider lists it at `/v1/models`. |
-| `A2A_SERVICE_TOKEN` | A random secret shared by the orchestrator and the agents (see [Quick start](#3-fill-in-four-settings)). |
+| `A2A_SERVICE_TOKEN` | A random secret shared by the orchestrator and the agents (see [Quick start](#3-answer-a-few-questions); `configure.py` creates it). |
 
 ### Create a GitHub token
 
@@ -423,15 +506,55 @@ LLM_TIMEOUT_S=300                           # local models are slower
 - **`LLM_CHARS_PER_TOKEN`:** after a run, divide `prompt_chars` by `prompt_tokens` in any model
   step of `report.json` to get your model's real ratio. Round down a little.
 
+### A different model per stage
+
+`MODEL=provider:model` sets the model for every stage. A stage with its own line uses that
+instead:
+
+```dotenv
+MODEL=openai_compatible:<model>          # every stage, unless named below (uses the LLM_* settings)
+MODEL_REVIEW=lmstudio:<model>            # code review, on a second server
+LMSTUDIO_BASE_URL=http://host.docker.internal:1234/v1
+```
+
+- **The stages:** `MODEL_SCOPE` (the orchestrator choosing what to run), `MODEL_PLANNING`,
+  `MODEL_DEVELOPMENT`, `MODEL_REVIEW`, `MODEL_SECURITY`, `MODEL_RELEASE`.
+- **The providers:** the built-in ones in [Model providers](#model-providers). **Any other name
+  you choose** (lowercase letters, digits and `_`) is an OpenAI-compatible server with its own
+  settings: `<NAME>_BASE_URL` (required), `<NAME>_API_KEY` (optional), and the size settings
+  `<NAME>_CONTEXT_TOKENS`, `<NAME>_MAX_TOKENS`, `<NAME>_CHARS_PER_TOKEN`, `<NAME>_JSON_MODE`. So
+  several servers can be used side by side, each with its own address, key and limits.
+- **The value is split at the first colon,** so model names with colons work: `lmstudio:qwen3:4b`.
+- **Without any `MODEL` line,** `LLM_MODEL` is used for every stage, exactly as before.
+- **Each agent checks its own stage's settings when it starts.** If something is missing it
+  stops at once and its log says what: `docker compose logs code-review`. Settings of a provider
+  that no stage uses are never checked, so they cannot get in the way.
+
 ### All settings
 
 **Model**
 
 | Setting | Default | Purpose |
 |---|---|---|
+| `MODEL` | not set | `provider:model` for every stage; without it, `LLM_MODEL` is used. See [A different model per stage](#a-different-model-per-stage). |
+| `MODEL_<STAGE>` | not set | The model for one stage: `MODEL_SCOPE`, `MODEL_PLANNING`, `MODEL_DEVELOPMENT`, `MODEL_REVIEW`, `MODEL_SECURITY`, `MODEL_RELEASE`. |
 | `LLM_MAX_TOKENS` | `2000` | Longest reply, in tokens. Sent to the provider as the reply cap, and the same room is kept free when prompt size is checked. Raise it if long replies are cut off. |
-| `LLM_TIMEOUT_S` | `120` | Seconds allowed for one model call. |
+| `LLM_TIMEOUT_S` | `300` | Seconds allowed for one model call, for every provider. |
 | `LLM_JSON_MODE` | `none` | `json_object` asks the provider to force JSON. Leave unset if the provider rejects it. |
+
+The `LLM_*` size and JSON settings belong to the `openai_compatible` provider. Every other
+provider has the same settings with its own prefix: `ANTHROPIC_`, `OPENAI_`, `HF_`, `OLLAMA_`, or
+your own name's, for example `LMSTUDIO_MAX_TOKENS`.
+
+**Provider keys and addresses**
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | empty, `https://api.anthropic.com` | Claude |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | empty, `https://api.openai.com/v1` | OpenAI |
+| `HF_TOKEN`, `HF_BASE_URL` | empty, `https://router.huggingface.co/v1` | Hugging Face |
+| `OLLAMA_BASE_URL`, `OLLAMA_API_KEY` | `http://host.docker.internal:11434/v1` in Docker, `http://localhost:11434/v1` outside; empty | Ollama |
+| `<NAME>_BASE_URL`, `<NAME>_API_KEY` | none | An OpenAI-compatible server under a name you choose |
 | `TRUSTED_HTTP_HOSTS` | empty | Hosts that may be reached over plain `http`, comma-separated. Everything else needs `https`, except `localhost`. |
 
 **Prompt size**
@@ -488,7 +611,10 @@ Then run a request from another terminal:
 uv run --env-file .env python -m orchestrator --repo https://github.com/OWNER/REPO --scope plan "Plan adding input validation"
 ```
 
-To check that an agent is up, read its card: `curl http://127.0.0.1:9103/.well-known/agent-card.json`.
+Check everything with `uv run --env-file .env python -m orchestrator --check`. Outside Docker,
+Ollama is found at `http://localhost:11434/v1`, and other servers on your machine at
+`localhost`. To check one agent, read its card:
+`curl http://127.0.0.1:9103/.well-known/agent-card.json` (it also names the agent's model).
 Agent addresses can be changed with `ANALYSIS_PLANNING_AGENT_URL`, `DEVELOPMENT_TESTING_AGENT_URL`,
 `CODE_REVIEW_AGENT_URL`, `SECURITY_AGENT_URL` and `INTEGRATION_RELEASE_AGENT_URL`.
 
@@ -502,6 +628,7 @@ no agent port is published.
 ```
 orchestrator --repo REPO [--scope SCOPE] [--branch BRANCH] [--issue N] [--allow-write] [--max-rework N] REQUEST...
 orchestrator --resume RUN_ID [--allow-write] [--max-rework N]
+orchestrator --check
 ```
 
 With Docker, start it as `docker compose run --rm orchestrator ...`; without Docker, as
@@ -517,6 +644,12 @@ With Docker, start it as `docker compose run --rm orchestrator ...`; without Doc
 | `--allow-write` | no | Allow commits and a pull request. Writing is never decided by the model alone. |
 | `--max-rework` | no | Most rework rounds for this run (default 2). `0` turns the loop off. |
 | `--resume` | no | Continue a saved run by its run id (see [Resuming a run](#resuming-a-run)). Use it instead of `REQUEST`, `--repo`, `--scope`, `--branch` and `--issue`. |
+| `--check` | no | Check every stage's model settings, send one tiny request to each model, check the agents run with today's `.env`, then stop. Exit code `0` when all is good. |
+| `--quiet` | no | No live lines while the run goes on; only the JSON summary at the end. |
+| `--verbose` | no | Also print the orchestrator's own log lines. |
+
+The live lines go to standard error and the JSON summary to standard output, so
+`... > result.json` keeps the summary clean while you still watch the run.
 
 ### Everyday Docker commands
 
@@ -536,16 +669,27 @@ With Docker, start it as `docker compose run --rm orchestrator ...`; without Doc
 | `Missing required environment variable: ...` | The setting is missing from `.env`. Add it and run `docker compose up -d --build`. |
 | `Agents not available: ...` | Those agents are not running. Check `docker compose ps` and `docker compose logs`. |
 | `agent refused the service token` | The agents started with a different `A2A_SERVICE_TOKEN`. Run `docker compose up -d --build`. |
-| `LLM_BASE_URL must be https, except for a model on this machine` | Add the model's host to `TRUSTED_HTTP_HOSTS`, then rebuild. |
+| `LLM_BASE_URL must be https, except for a model on this machine or in TRUSTED_HTTP_HOSTS` (or `<NAME>_BASE_URL ...`) | Add the model's host to `TRUSTED_HTTP_HOSTS`, then rebuild. |
+| `PatchPilot is not set up yet` | Run `python3 configure.py` (or `./start`), or fill in `.env` by hand. Then `docker compose up -d`. |
+| `the ... agent is not set up: ...` (in `--check`, a run, or the agent's log) | That agent's settings are incomplete; the message lists every problem. Fix `.env`, then `docker compose up -d`. |
+| `cannot reach ollama at ...: is it running` | Start Ollama (or the model server named), or correct its address in `.env`. |
+| `env file .../.env not found` | Your Docker Compose is older than 2.24. Update Docker, or create `.env` first with `python3 configure.py`. |
+| `Stopped before any work: ... use a model that is not set up` | A stage's provider is missing its key or address; each line names the stage and the setting. Fill it in, or point that stage at a provider that is ready. Then `docker compose up -d`. |
+| `... has no model named '...'; did you mean ...?` | The model name is misspelled or retired. Use one of the names offered. |
+| `the ... agent runs with ..., but .env now says ...` | `.env` changed after the agents started. Run `docker compose up -d`. |
+| `... refused the key` | The key is wrong, expired, or lacks a permission (Hugging Face: "Make calls to Inference Providers"). |
+| `... the account has no credit left or reached a spending limit` | Add credit with that provider (Hugging Face free accounts have none), or choose another model. PatchPilot does not retry this. |
+| `the reply was cut off at the reply limit ...; raise ..._MAX_TOKENS` | The answer was longer than allowed. Raise the setting it names. |
+| `Ollama cut the prompt` | Ollama's context is too small for the prompt. Start Ollama with a larger `OLLAMA_CONTEXT_LENGTH` and set `OLLAMA_CONTEXT_TOKENS` to the same number. |
 | `Scope '...' changes the repository; allow it with --allow-write` | Add `--allow-write`, and make sure `GITHUB_TOKEN` is set. |
 | `writing to GitHub needs GITHUB_TOKEN` | Writing always needs a token, even on a public repository. See [Create a GitHub token](#create-a-github-token). |
 | `The request does not match a supported scope` | Rephrase the request, or pass `--scope`. |
-| `the reply did not match ...` | The model's reply was cut off or malformed. Set `LLM_MAX_TOKENS`, or use a stronger model. |
+| `the reply did not match ...` | The model kept answering in the wrong shape, even after being told what was wrong. Use a stronger model for that stage. |
 | `the prompt is about N tokens, but the model takes at most M` | Planning or development input is too large for the model. Name fewer files, make a smaller change, or use a model with a larger context. |
 | A run hangs for many minutes, then fails | The prompt is too large and `LLM_CONTEXT_TOKENS` is not set. Set it (see [Using a local model](#using-a-local-model)). |
 | Review or security takes much longer than usual | The change is being reviewed in parts. The run report lists them under `review_parts`. |
 | `could not reach GitHub (ConnectError)` | A network or DNS hiccup. Reads are retried automatically; if it keeps happening, check your network or Docker's DNS. |
-| GitHub `403` or rate-limit errors | Without a token, GitHub allows about 60 requests an hour. Set `GITHUB_TOKEN`. |
+| `GitHub denied the call: without a token it allows only 60 calls an hour` | Set `GITHUB_TOKEN`; a read-only token for public repositories is enough, and raises the limit to 5,000. |
 | Outcome `blocked`, no pull request | Working as designed: a critical or high finding is still open. The pending list and `report.md` show which. `--resume RUN_ID --allow-write` gives it one more rework round. |
 | `branch ... has changed since PatchPilot last wrote to it` | Someone pushed to the work branch. PatchPilot will not write to a branch it no longer controls; start a new run. |
 | `Scope '...' writes to a new branch of its own ...; leave out --branch` | Writing scopes always create their own branch. Use `--branch` only to review an existing branch. |
@@ -673,16 +817,32 @@ PatchPilot/
 │   ├── state.py                    where the stage loop stands
 │   ├── client.py                   talks to the agents over A2A
 │   ├── outcome.py                  the run's outcome and pending list
-│   └── report.py                   writes report.md and report.json
+│   ├── report.py                   writes report.md and report.json
+│   ├── preflight.py                the checks before any work, and --check
+│   └── live.py                     the live lines showing each hand-off
 ├── common/                     shared code
-│   ├── llm.py                      the only code that calls the model (retries, prompt budget)
+│   ├── llm.py                      the one function agents call to ask a model (retries, prompt budget)
 │   ├── github.py                   the only code that calls GitHub (reads, branch, commits, PR)
 │   ├── gates.py                    the gate rules and the findings record across rounds
 │   ├── stage.py                    shared agent steps: pick and read files, review in parts
 │   ├── a2a_server.py               turns a run() function into an A2A agent
 │   ├── trace.py                    records each step for the run report
 │   └── config.py                   required settings, trusted hosts
+├── providers/                  one file per model provider, chosen per stage
+│   ├── base.py                     the contract every provider follows, and the failure kinds
+│   ├── registry.py                 which provider and model each stage uses (MODEL, MODEL_<STAGE>)
+│   ├── catalog.py                  suggested models and key pages (used by configure.py)
+│   ├── anthropic.py                Claude, in its own format
+│   ├── openai_style.py             shared code for servers that speak the OpenAI way, used by:
+│   ├── openai.py                   OpenAI
+│   ├── huggingface.py              Hugging Face's router (open models)
+│   ├── ollama.py                   Ollama, with the silent-cut check
+│   └── openai_compatible.py        any other server, with the LLM_* settings
 ├── schemas/                    the data exchanged between services (Pydantic models)
+├── tests/                      tests, including a whole run against a fake model and GitHub:
+│                                   uv run python -m unittest discover -s tests -t .
+├── configure.py                the setup questions; writes .env
+├── start, start.ps1            one command: setup (first time), start the agents, check
 ├── runs/                       run reports (created on first run; not committed)
 ├── Dockerfile                  one image for all six services
 ├── docker-compose.yml          the five agents and the orchestrator on a private network
@@ -711,8 +871,15 @@ describes it, `LogicExecutor` runs its `logic.run()` for each message and return
 to `SCOPE_PROMPT`, all in [orchestrator/scope.py](orchestrator/scope.py). To give it a rework
 loop, add a rule to `REWORK` in the same file.
 
-**Switch models:** change `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` in `.env`, then run
-`docker compose up -d --build`.
+**Switch models:** change `MODEL` (or `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`) in `.env`,
+or give one stage its own `MODEL_<STAGE>` line, then run `docker compose up -d --build`.
+
+**Add a provider:** a server that speaks the OpenAI way needs no code: give it a name of your
+own (see [A different model per stage](#a-different-model-per-stage)). A provider with its own
+way of talking gets a file in `providers/` with `build(model, model_setting, env)`, following
+the contract in [providers/base.py](providers/base.py), and one line in `BUILT_IN` in
+[providers/registry.py](providers/registry.py). Run the tests with
+`uv run python -m unittest discover -s tests -t .`.
 
 ---
 
@@ -728,7 +895,10 @@ loop, add a rule to `REWORK` in the same file.
 - **Prompt size is estimated, not counted** (`LLM_CHARS_PER_TOKEN`).
 - **Agent task history is kept in memory** and lost when an agent restarts.
 - **One GitHub token for all agents.** Planning, review and security only need read access.
-- **No automated test suite** in the repository yet.
+- **Hosted providers are tested against recorded answers**, not live keys, in the test suite.
+  Run `--check` with your key: it sends one real request to each model.
+- **JSON is asked for in the prompt** with every provider; providers' own "force JSON" features
+  are not used yet.
 
 ## Roadmap
 
@@ -742,4 +912,4 @@ Later:
 - Sandbox containers that run the repository's tests before code review
 - An HTTP API for the orchestrator, so it can run as a long-lived service
 - Separate read-only and write GitHub tokens per agent
-- Automated tests with a stubbed model and GitHub
+- Each provider's own "force JSON" feature, tool calls, and automatic context sizes for local servers
