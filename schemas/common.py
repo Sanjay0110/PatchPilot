@@ -11,6 +11,12 @@ MAX_AGENT_INPUT_CHARS = 200_000
 # Names of the artifacts an agent attaches to its task: its report, and the steps it took.
 RESULT_ARTIFACT = "result"
 TRACE_ARTIFACT = "trace"
+# An agent card extension naming the model the agent runs with (provider:model, never a key),
+# so the orchestrator can tell when agents still use an older .env.
+MODEL_EXTENSION = "urn:patchpilot:model"
+# An agent card extension saying the agent is not set up yet, and why (no secrets in it).
+SETUP_EXTENSION = "urn:patchpilot:not-set-up"
+SETUP_HINT = "run python3 configure.py (or fill in .env by hand), then docker compose up -d"
 
 
 class AgentStatus(StrEnum):
@@ -118,3 +124,6 @@ class StageInput(BaseModel):
     # For the stages that write: the commit PatchPilot last wrote to the work branch. If the
     # branch has moved since (someone else pushed), the stage refuses to write.
     expected_head: str | None = None
+    # What the change is meant to do, from the plan (goal, requirements with acceptance criteria,
+    # approach, files): given to every stage after planning, so each checks the work against it.
+    brief: dict | None = None

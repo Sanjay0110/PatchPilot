@@ -20,6 +20,7 @@ RUN uv sync --frozen --no-dev
 
 # The code. Secrets are not copied; they arrive as environment variables at run time.
 COPY common ./common
+COPY providers ./providers
 COPY schemas ./schemas
 COPY agents ./agents
 COPY orchestrator ./orchestrator

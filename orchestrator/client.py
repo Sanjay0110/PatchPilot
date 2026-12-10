@@ -10,13 +10,14 @@ ask_agent() asks once. Retries happen inside the agent, around its LLM call.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import TypeVar
 from urllib.parse import urlsplit
 
 import httpx
 from a2a.client import A2ACardResolver, ClientConfig, create_client
 from a2a.helpers import get_artifact_text, get_message_text, new_text_message
-from a2a.types import AgentCard, Role, SendMessageRequest, TaskState
+from a2a.types import AgentCard, GetTaskRequest, Role, SendMessageRequest, TaskState
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from common import llm
@@ -73,7 +74,7 @@ async def fetch_card(http: httpx.AsyncClient, name: str, url: str) -> AgentCard 
             raise RuntimeError("agent card points to a different host")
         return card
     except Exception:
-        log.warning("agent %s is not available", name)
+        log.info("agent %s is not available", name)  # the caller says so (discover, --check)
         return None
 
 
@@ -98,18 +99,40 @@ def _steps(task) -> list[dict]:
         return [{"kind": "trace", "note": "the agent's step record could not be read"}]
 
 
+MAX_PROGRESS_LINES = 500  # progress lines shown for one stage; the rest are skipped
+
+
 async def _send(
-    http: httpx.AsyncClient, card: AgentCard, text: str, schema: type[T], run_id: str | None
+    http: httpx.AsyncClient,
+    card: AgentCard,
+    text: str,
+    schema: type[T],
+    run_id: str | None,
+    on_progress: Callable[[str], None] | None,
 ) -> tuple[T, list[dict]]:
+    # An agent that streams sends its progress lines as "working" status updates while it
+    # works; the finished task, with its result, is then read once at the end.
+    streaming = bool(card.capabilities.streaming)
     client = await create_client(
-        agent=card, client_config=ClientConfig(streaming=False, httpx_client=http)
+        agent=card, client_config=ClientConfig(streaming=streaming, httpx_client=http)
     )
     try:
         message = new_text_message(text, role=Role.ROLE_USER, context_id=run_id)
-        task = None
+        task, task_id, shown = None, None, 0
         async for chunk in client.send_message(SendMessageRequest(message=message)):
             if chunk.HasField("task"):
-                task = chunk.task
+                task, task_id = chunk.task, chunk.task.id
+            elif chunk.HasField("status_update"):
+                update = chunk.status_update
+                task_id = update.task_id or task_id
+                if (on_progress and update.status.state == TaskState.TASK_STATE_WORKING
+                        and update.status.HasField("message") and shown < MAX_PROGRESS_LINES):
+                    shown += 1
+                    on_progress(get_message_text(update.status.message))
+            elif chunk.HasField("artifact_update"):
+                task_id = chunk.artifact_update.task_id or task_id
+        if streaming and task_id:
+            task = await client.get_task(GetTaskRequest(id=task_id))
     finally:
         await client.close()
 
@@ -138,14 +161,22 @@ def _http_status(err: BaseException) -> int | None:
 
 
 async def ask_agent(
-    http: httpx.AsyncClient, card: AgentCard, text: str, schema: type[T], run_id: str | None = None
+    http: httpx.AsyncClient,
+    card: AgentCard,
+    text: str,
+    schema: type[T],
+    run_id: str | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> tuple[T, list[dict]]:
     """Ask one agent once. Returns a validated `schema` object and the steps the agent recorded.
 
-    Raises AgentError on failure. `run_id` travels as the A2A context id.
+    Raises AgentError on failure. `run_id` travels as the A2A context id. `on_progress`
+    receives the agent's progress lines as they arrive (untrusted text from another process).
     """
     try:
-        return await asyncio.wait_for(_send(http, card, text, schema, run_id), timeout=AGENT_TIMEOUT_S)
+        return await asyncio.wait_for(
+            _send(http, card, text, schema, run_id, on_progress), timeout=AGENT_TIMEOUT_S
+        )
     except AgentError:
         raise
     except asyncio.TimeoutError:

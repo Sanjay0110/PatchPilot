@@ -29,6 +29,6 @@ CARD = make_card(
 )
 
 if __name__ == "__main__":
-    serve(CARD, logic.run, port=PORT)
+    serve(CARD, logic.run, port=PORT, stage="security")
 
 

@@ -6,6 +6,8 @@ started, record() does nothing, so the same code runs unchanged in tests and scr
 
   collect()      start a record for this task and the code it awaits; yields its steps
   record()       add one step to the current record
+  progress()     a short line saying what is happening now, for the live view; also recorded
+  listen()       inside collect(): send every progress line to a function (the agent's A2A updates)
   run_id()       the id of the run this work belongs to, or "-"
   full_detail()  whether steps may also carry prompts and model replies
 
@@ -23,7 +25,7 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Iterator
+from typing import Callable, Iterator
 
 MAX_STEPS = 500           # a record stops growing after this many steps
 MAX_DETAIL_CHARS = 50_000  # one prompt or reply, in full-detail mode
@@ -31,6 +33,8 @@ MAX_DETAIL_CHARS = 50_000  # one prompt or reply, in full-detail mode
 _RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 _steps: ContextVar[list[dict] | None] = ContextVar("patchpilot_trace_steps", default=None)
+_listener: ContextVar[Callable[[str], None] | None] = ContextVar("patchpilot_trace_listener", default=None)
+MAX_PROGRESS_CHARS = 300
 _run_id: ContextVar[str] = ContextVar("patchpilot_run_id", default="-")
 
 
@@ -62,6 +66,30 @@ def record(kind: str, **details) -> None:
             steps.append({"at": _now(), "kind": "trace", "note": "later steps were left out"})
         return
     steps.append({"at": _now(), "kind": kind, **details})
+
+
+def progress(text: str) -> None:
+    """Say what is happening now, in one short line without file contents or prompts.
+
+    The line is recorded like any step, and sent to the listener when there is one."""
+    text = " ".join(text.split())[:MAX_PROGRESS_CHARS]
+    record("progress", text=text)
+    listener = _listener.get()
+    if listener is not None:
+        try:
+            listener(text)
+        except Exception:  # a broken live view must never break the work
+            logging.getLogger(__name__).debug("progress listener failed", exc_info=True)
+
+
+@contextmanager
+def listen(listener: Callable[[str], None]) -> Iterator[None]:
+    """Send every progress() line inside this block to `listener`."""
+    token = _listener.set(listener)
+    try:
+        yield
+    finally:
+        _listener.reset(token)
 
 
 def run_id() -> str:
