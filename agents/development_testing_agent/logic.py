@@ -1,8 +1,9 @@
 """Development and testing agent: the work.
 
   1. read the files the plan names
-  2. LLM call: return the full new content of every file to create or change
-  3. check every file, then create the work branch and write them, one commit per file
+  2. LLM call: edits for every file to change (or the full content of a new file)
+  3. apply the edits in code, check every file, then create the work branch and write them,
+     one commit per file
 
 Only the files the plan names may be changed, and never a protected file (common/github.py).
 The model gets that list. An answer that changes any other file is sent back once with the
@@ -20,17 +21,18 @@ once the branch is confirmed to be exactly where PatchPilot left it (expected_he
 Tests are not run: this version cannot execute code. The report says so.
 """
 
-import json
 import logging
+from collections.abc import Awaitable, Callable
 
 from pydantic import ValidationError
 
 from common import github, llm, trace
 from common.stage import (
     DATA_RULE,
-    MAX_LISTED,
     MAX_PICKED,
+    folder_overview,
     issue_task,
+    nearby_overview,
     parse_input,
     pick_files,
     read_files,
@@ -47,16 +49,21 @@ log = logging.getLogger(__name__)
 
 MAX_CHANGED_FILES = 20
 
-WRITE_RULE = """Return every file you create or change in `files`, each with its complete new content.
-Give whole files, never fragments or diffs. Leave out files you did not change.
+WRITE_RULE = """Return every file you create or change in `files`, one entry per file:
+- An existing file: give `edits`. Each edit has `find`, an exact excerpt of the file's current
+  content (whole lines, copied character for character, with enough lines to appear only once),
+  and `replace`, the new text for it. Edits apply in order, each to the result of the one before.
+- A new file, or a rewrite of most of a file: give its complete `content` instead of edits.
+Never both for one file. Leave out files you do not change.
 Change only files listed in `files_you_may_change`: a change to any other file is refused.
 You cannot delete or rename files. Keep the change as small as the plan allows.
 When `issue` is given, the change is for that issue only."""
 
-RETRY_RULE = """Your last answer changed files you may not change. They are listed in
-`refused_in_your_last_answer`, each with the reason. Answer again in full, changing only files
-in `files_you_may_change`. If the task cannot be done without a refused file, leave that file
-out and say in `unresolved_items` what a person must change in it."""
+RETRY_RULE = """Your last answer could not be used as it was: `problems_in_your_last_answer` says
+why, for each file (a file you may not change, or an edit whose `find` text was not found exactly
+once). Answer again in full. Change only files in `files_you_may_change`, and copy every `find`
+exactly from the file's current content. If the task cannot be done without a refused file, leave
+that file out and say in `unresolved_items` what a person must change in it."""
 
 REWORK_RULE = """This is a rework round. Reviewers checked the change already on the work branch and
 found problems, listed in `findings_to_fix` with the most important first. Every finding marked
@@ -118,33 +125,124 @@ def refused_items(refused: dict[str, str]) -> list[str]:
     return [f"{path}: {reason}" for path, reason in refused.items()]
 
 
-def unique_changes(draft: DevelopmentDraft) -> list[FileChange]:
-    return list({change.path: change for change in draft.files}.values())  # one entry per path
+MIXED_FORMS = ("one file was given both as complete content and as edits; give each file once, "
+               "either as its complete `content` or as `edits`")
+
+
+def unique_changes(draft: DevelopmentDraft) -> tuple[list[FileChange], dict[str, str]]:
+    """One entry per path. Several entries for one file: their edits are kept in order, and
+    complete content given after content replaces it. A file given both as content and as edits
+    is a problem for the model to fix (applying the edits to either would lose one of them).
+    Returns the changes and, per file, such a problem."""
+    merged: dict[str, FileChange] = {}
+    problems: dict[str, str] = {}
+    for change in draft.files:
+        earlier = merged.get(change.path)
+        if earlier is not None and bool(earlier.edits) != bool(change.edits):
+            problems[change.path] = MIXED_FORMS
+        elif earlier is not None and change.edits:
+            change = earlier.model_copy(update={"edits": earlier.edits + change.edits})
+        merged[change.path] = change
+    return [c for c in merged.values() if c.path not in problems], problems
+
+
+ReadFn = Callable[[str], Awaitable[str | None]]
+
+
+def apply_edit(text: str, find: str, replace: str) -> tuple[str | None, int]:
+    """Apply one edit. Returns the new text, or None and how often `find` was found (0 or more
+    than 1). Exact text first; when it is not found, lines that differ only in trailing spaces or
+    line endings still match, because models often get those wrong."""
+    if find:
+        count = text.count(find)
+        if count == 1:
+            return text.replace(find, replace, 1), 1
+        if count > 1:
+            return None, count
+    want = [line.rstrip() for line in find.strip("\r\n").splitlines()]
+    if not want or not any(want):
+        return None, 0
+    lines = text.split("\n")
+    plain = [line.rstrip() for line in lines]
+    starts = [i for i in range(len(lines) - len(want) + 1) if plain[i:i + len(want)] == want]
+    if len(starts) != 1:
+        return None, len(starts)
+    start = starts[0]
+    replacement = replace.strip("\r\n")
+    middle = replacement.split("\n") if replacement else []   # an empty replacement deletes the lines
+    return "\n".join(lines[:start] + middle + lines[start + len(want):]), 1
+
+
+async def resolve_changes(
+    changes: list[FileChange], current: dict[str, str], read: ReadFn
+) -> tuple[list[FileChange], dict[str, str]]:
+    """Turn edits into each file's complete new content. `current` holds the files the model was
+    given; any other file it edits is read with `read`. Returns the changes, each with complete
+    content, and per file the reason its edits could not be applied."""
+    resolved: list[FileChange] = []
+    problems: dict[str, str] = {}
+    for change in changes:
+        if not change.edits:
+            resolved.append(change)
+            continue
+        text = current.get(change.path)
+        if text is None:
+            text = await read(change.path)
+        if text is None:
+            problems[change.path] = "edits were given, but the file does not exist: give its complete `content`"
+            continue
+        for number, item in enumerate(change.edits, 1):
+            updated, found = apply_edit(text, item.find, item.replace)
+            if updated is None:
+                problems[change.path] = (f"edit {number}: its `find` text was found {found} times in the current file; "
+                                         "it must be found exactly once")
+                break
+            text = updated
+        else:
+            resolved.append(FileChange(path=change.path, content=text, summary=change.summary))
+    return resolved, problems
 
 
 async def draft_within(
-    system: str, material: dict, allowed: list[str]
+    system: str, material: dict, allowed: list[str], read: ReadFn
 ) -> tuple[DevelopmentDraft, list[FileChange], dict[str, str]]:
-    """The model's changes, kept to the allowed files. An answer that goes outside them is sent
-    back once, with the refused paths and why. Returns the draft, its changes, and the paths
-    still refused (empty when the answer can be written)."""
-    draft = await llm.call_llm(system, json.dumps(material), DevelopmentDraft)
-    changes = unique_changes(draft)
-    refused = refused_paths(changes, allowed)
-    if not refused:
-        return draft, changes, refused
-    trace.record("paths_refused", answer=1, paths=refused)
+    """The model's changes, kept to the allowed files and turned into complete files. An answer
+    that goes outside the allowed files, or whose edits do not apply, is sent back once with the
+    reasons. Returns the draft, the changes (complete content), and per file what is still wrong
+    (empty when the answer can be written)."""
+    current = material.get("files") or {}
+
+    async def check(draft: DevelopmentDraft) -> tuple[list[FileChange], dict[str, str]]:
+        changes, mixed = unique_changes(draft)
+        refused = refused_paths(changes, allowed)
+        resolved, problems = await resolve_changes([c for c in changes if c.path not in refused], current, read)
+        return resolved, {**mixed, **refused, **problems}
+
+    draft = await llm.call_llm(system, llm.render(material), DevelopmentDraft)
+    changes, problems = await check(draft)
+    if not problems:
+        return draft, changes, problems
+    trace.record("answer_refused", answer=1, problems=problems)
     retry_system = f"{system}\n\n{RETRY_RULE}"
-    again = {**material, "refused_in_your_last_answer": refused}
-    if llm.prompt_chars(retry_system, json.dumps(again), DevelopmentDraft) > llm.prompt_limit_chars():
-        trace.record("paths_refused_not_asked_again", reason="asking again does not fit in the prompt limit")
-        return draft, changes, refused
-    draft = await llm.call_llm(retry_system, json.dumps(again), DevelopmentDraft)
-    changes = unique_changes(draft)
-    refused = refused_paths(changes, allowed)
-    if refused:
-        trace.record("paths_refused", answer=2, paths=refused)
-    return draft, changes, refused
+    again = {**material, "problems_in_your_last_answer": problems}
+    if llm.prompt_chars(retry_system, llm.render(again), DevelopmentDraft) > llm.prompt_limit_chars():
+        trace.record("answer_refused_not_asked_again", reason="asking again does not fit in the prompt limit")
+        return draft, changes, problems
+    draft = await llm.call_llm(retry_system, llm.render(again), DevelopmentDraft)
+    changes, problems = await check(draft)
+    if problems:
+        trace.record("answer_refused", answer=2, problems=problems)
+    return draft, changes, problems
+
+
+def reader(repo: str, ref: str) -> ReadFn:
+    """Reads a file the model edits but was not given; None when it does not exist."""
+    async def read(path: str) -> str | None:
+        try:
+            return await github.read_file(repo, path, ref)
+        except github.GitHubError:
+            return None
+    return read
 
 
 def rework_findings(rework: ReworkRequest, detail: str) -> list[dict]:
@@ -175,7 +273,7 @@ async def run(task: str) -> DevelopmentResult:
     existing = set(paths)
     to_read = files_named_in_plan(stage_input.previous_result, existing)
     if not to_read:  # no usable plan: let the LLM choose from the file list
-        to_read = await pick_files(issue_task(stage_input.request, issue), paths)
+        to_read = await pick_files(issue_task(stage_input.request, issue), paths, "development")
     named = plan_paths(stage_input.previous_result) or to_read
     allowed = may_change(named)
     if not allowed:  # nothing could be written: say so before spending a model call
@@ -192,16 +290,17 @@ async def run(task: str) -> DevelopmentResult:
         "issue": issue,
         "plan": plan_for_development(stage_input.previous_result),
         "files_you_may_change": allowed,
-        "all_file_paths": useful_paths(paths)[:MAX_LISTED],
+        "repository_folders": folder_overview(useful_paths(paths)),
+        "nearby_files": nearby_overview(useful_paths(paths), allowed + to_read),
         "files": await read_files(repo, base, to_read),
     }
     system = f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{WRITE_RULE}"
-    draft, changes, refused = await draft_within(system, material, allowed)
+    draft, changes, refused = await draft_within(system, material, allowed, reader(repo, base))
     if refused:
         return DevelopmentResult(
             status=AgentStatus.FAILED,
-            implementation_summary="Nothing was written: the model changed files it may not change, "
-            "also when asked again.",
+            implementation_summary="Nothing was written: the model changed files it may not change, or gave "
+            "edits that could not be applied, also when asked again.",
             unresolved_items=refused_items(refused) + draft.unresolved_items,
         )
     if not changes or len(changes) > MAX_CHANGED_FILES:
@@ -245,11 +344,11 @@ async def rework_round(stage_input: StageInput, rework: ReworkRequest) -> Develo
             "files_you_may_change": allowed,
             "files": files,
         }
-        if llm.prompt_chars(system, json.dumps(material), DevelopmentDraft) <= llm.prompt_limit_chars():
+        if llm.prompt_chars(system, llm.render(material), DevelopmentDraft) <= llm.prompt_limit_chars():
             break
     trace.record("rework_material", round=rework.round, findings=len(rework.findings),
                  blocking=sum(f.blocking for f in rework.findings), detail=detail, files_read=list(files))
-    draft, changes, refused = await draft_within(system, material, allowed)
+    draft, changes, refused = await draft_within(system, material, allowed, reader(repo, branch))
 
     # In a rework round, nothing written is not a failure of the run: review and security check
     # the branch again, and the gates decide. What was refused is listed for a person.
@@ -259,7 +358,8 @@ async def rework_round(stage_input: StageInput, rework: ReworkRequest) -> Develo
             implementation_summary=draft.implementation_summary,
             branch=branch,
             unresolved_items=draft.unresolved_items
-            + [f"Rework round {rework.round}: nothing was written, the model changed files it may not change."]
+            + [f"Rework round {rework.round}: nothing was written, the model changed files it may not change "
+               "or gave edits that could not be applied."]
             + refused_items(refused),
         )
     if not changes or len(changes) > MAX_CHANGED_FILES:
@@ -287,7 +387,8 @@ async def write_changes(
     check_changes(changes)
     commit = None
     for change in changes:
-        message = (change.summary.strip() or f"Update {change.path}")[:200]
+        # The summary comes from the model: a "Fixes #7" in it would close the issue on merge.
+        message = github.no_closing_keywords(change.summary.strip() or f"Update {change.path}")[:200]
         commit = await github.write_file(repo, branch, change.path, change.content, message)
     log.info("wrote %d file(s) to %s", len(changes), branch)
     return DevelopmentResult(

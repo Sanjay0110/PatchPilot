@@ -1,6 +1,7 @@
 
 from enum import StrEnum
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 from schemas.common import AgentStatus, EarlierFindingStatus, Finding
 
 
@@ -21,3 +22,5 @@ class CodeReviewReport(BaseModel):
     observations: list[str] = Field(default_factory=list)
     coverage_gaps: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+    # Filled by code, not the model: the files the review read (security reads the same ones).
+    files_reviewed: SkipJsonSchema[list[str]] = Field(default_factory=list)

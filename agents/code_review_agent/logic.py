@@ -55,8 +55,10 @@ async def run(task: str) -> CodeReviewReport:
     base = {
         "request": stage_input.request,
         "repository": stage_input.repo,
+        "brief": stage_input.brief,
         "previous_stage": stage_input.previous_stage,
         "previous_report": stage_input.previous_result,
         **recheck,
     }
-    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{ISSUE_RULE}{rule}", CodeReviewReport, merge)
+    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{ISSUE_RULE}{rule}",
+                                 CodeReviewReport, merge, purpose="review")

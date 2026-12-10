@@ -1,18 +1,19 @@
 """Analysis and planning agent: the work.
 
   1. read the file list (and the issue, if one was given: all of it)
-  2. LLM call: which files matter for this request?
-  3. read those files
+  2. LLM call: which files matter for this request? (the only call that sees the whole list)
+  3. read those files, and list the other files in their folders
   4. LLM call: write the implementation plan
 
 The plan must name every file to create or change: the development stage may change only
 those, and never a protected file (common/github.py).
 """
 
-import json
-
 from common import github, llm
-from common.stage import DATA_RULE, MAX_LISTED, issue_task, parse_input, pick_files, read_files, read_issue, useful_paths
+from common.stage import (
+    DATA_RULE, folder_overview, issue_task, nearby_overview, parse_input, pick_files, read_files, read_issue,
+    useful_paths,
+)
 from schemas.analysis_planning import ImplementationPlan
 
 from .prompts import SYSTEM_PROMPT
@@ -33,15 +34,18 @@ async def run(task: str) -> ImplementationPlan:
     base = await github.get_default_branch(repo)
     issue = await read_issue(stage_input, whole=True)
     paths = await github.list_files(repo, base)
-    picked = await pick_files(issue_task(stage_input.request, issue), paths)
+    picked = await pick_files(issue_task(stage_input.request, issue), paths, "planning")
 
+    # Only the chosen files and what sits next to them: the whole file list was already used to
+    # choose, and sending it again would fill a small model's prompt on a large repository.
     material = {
         "request": stage_input.request,
         "repository": repo,
         "branch": base,
         "issue": issue,
-        "all_file_paths": useful_paths(paths)[:MAX_LISTED],
+        "repository_folders": folder_overview(useful_paths(paths)),
+        "nearby_files": nearby_overview(useful_paths(paths), picked),
         "files": await read_files(repo, base, picked),
     }
     system = f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{scope_rule()}"
-    return await llm.call_llm(system, json.dumps(material), ImplementationPlan)
+    return await llm.call_llm(system, llm.render(material), ImplementationPlan)

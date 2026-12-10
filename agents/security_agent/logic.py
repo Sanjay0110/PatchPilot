@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from common import trace
 from common.stage import (
     DATA_RULE,
+    SECURITY_ISSUE_RULE,
     merged_findings,
     merged_texts,
     merged_verdicts,
@@ -84,8 +85,23 @@ async def run(task: str) -> SecurityAssessment:
     base = {
         "request": stage_input.request,
         "repository": stage_input.repo,
+        "brief": stage_input.brief,
         "previous_stage": stage_input.previous_stage,
         "previous_report": earlier_report(stage_input.previous_stage, stage_input.previous_result),
         **recheck,
     }
-    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}{rule}", SecurityAssessment, merge)
+    return await review_in_parts(stage_input, base, f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{SECURITY_ISSUE_RULE}{rule}",
+                                 SecurityAssessment, merge, purpose="security",
+                                 reuse=reviewed_files(stage_input.previous_stage, stage_input.previous_result))
+
+
+def reviewed_files(previous_stage: str | None, previous_result: dict | None) -> list[str] | None:
+    """The files the code review just read, when it read chosen files (not a diff). Security reads
+    the same ones instead of asking the model to choose again: one model call less, and the two
+    reviews look at the same code."""
+    if previous_stage != "code_review" or not isinstance(previous_result, dict):
+        return None
+    files = previous_result.get("files_reviewed")
+    if not isinstance(files, list):
+        return None
+    return [p for p in files if isinstance(p, str)] or None

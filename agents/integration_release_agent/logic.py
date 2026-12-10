@@ -12,10 +12,9 @@ A PatchPilot pull request never closes an issue by itself: closing keywords the 
 ("Fixes #12") are turned into "Refs #12" (see no_closing_keywords()).
 """
 
-import json
-import re
 
 from common import gates, github, llm, trace
+from common.github import no_closing_keywords  # also used for commit messages (development)
 from common.stage import DATA_RULE, parse_input, read_issue
 from schemas.common import AgentStatus, GateSummary, StageInput
 from schemas.integration_release import (
@@ -44,13 +43,14 @@ def diff_stat(diff: str) -> list[dict]:
     return stats
 
 
-def pr_material(request: str, repo: str, diff: str, system: str, issue: dict | None = None) -> dict:
+def pr_material(request: str, repo: str, diff: str, system: str, issue: dict | None = None,
+                brief: dict | None = None) -> dict:
     """What the model needs to describe the change. The whole diff when it fits; otherwise the
     changed files with line counts. This stage only writes the pull request text: the review
     and security stages have already examined every line, and the pull request shows them all."""
     about = {"issue": {"number": issue["number"], "title": issue["title"]}} if issue else {}
-    material = {"request": request, "repository": repo, **about, "diff": diff}
-    if llm.prompt_chars(system, json.dumps(material), ReleaseDraft) <= llm.prompt_limit_chars():
+    material = {"request": request, "repository": repo, **about, "brief": brief, "diff": diff}
+    if llm.prompt_chars(system, llm.render(material), ReleaseDraft) <= llm.prompt_limit_chars():
         return material
     stat = diff_stat(diff)
     trace.record("pr_material", diff_chars=len(diff), described_from="changed files with line counts", files=len(stat))
@@ -58,6 +58,7 @@ def pr_material(request: str, repo: str, diff: str, system: str, issue: dict | N
         "request": request,
         "repository": repo,
         **about,
+        "brief": brief,
         "note": "The diff is too large to include. Describe the change from the changed files and line counts.",
         "changed_files": stat,
     }
@@ -116,14 +117,15 @@ async def run(task: str) -> IntegrationReleaseReport:
 
     issue = await read_issue(stage_input)
     system = f"{SYSTEM_PROMPT}\n\n{DATA_RULE}\n\n{PR_RULE}"
-    material = pr_material(stage_input.request, repo, diff, system, issue)
-    draft = await llm.call_llm(
-        system, json.dumps(material), ReleaseDraft
-    )
+    material = pr_material(stage_input.request, repo, diff, system, issue, stage_input.brief)
+    draft = await llm.call_llm(system, llm.render(material), ReleaseDraft)
     title = no_closing_keywords(draft.pr_title).strip()[:200] or f"PatchPilot: {branch}"
     issue_note = f"Refs #{issue['number']}\n\n" if issue else ""
     findings_note = findings_section(summary)
     room = github.MAX_TEXT_CHARS - len(issue_note) - len(findings_note)
+    if room < MIN_DESCRIPTION_CHARS:  # very many findings: keep the description, shorten the list
+        findings_note = _cut_findings(findings_note, github.MAX_TEXT_CHARS - len(issue_note) - MIN_DESCRIPTION_CHARS)
+        room = github.MAX_TEXT_CHARS - len(issue_note) - len(findings_note)
     description = issue_note + no_closing_keywords(draft.pr_description)[:room] + findings_note
     pr = await github.open_pull_request(repo, branch, base, title, description)
     return IntegrationReleaseReport(
@@ -140,15 +142,16 @@ async def run(task: str) -> IntegrationReleaseReport:
     )
 
 
-# "Fixes #12", "closes: owner/repo#12", "Resolved #12" ...: GitHub closes the issue on merge.
-_CLOSING = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*((?:[\w.-]+/[\w.-]+)?#\d+)", re.IGNORECASE
-)
+MIN_DESCRIPTION_CHARS = 4_000  # the model's own description always keeps at least this much room
+MORE_FINDINGS = "\n- …and more: see the PatchPilot run report for every finding."
 
 
-def no_closing_keywords(text: str) -> str:
-    """Turn closing keywords into plain references, so the pull request closes no issue."""
-    return _CLOSING.sub(lambda m: f"Refs {m.group(1)}", text)
+def _cut_findings(section: str, limit: int) -> str:
+    """The findings section cut at a whole line to fit `limit`, with a note that more exist."""
+    if len(section) <= limit:
+        return section
+    cut = section.rfind("\n", 0, max(0, limit - len(MORE_FINDINGS)))
+    return section[: max(cut, 0)] + MORE_FINDINGS
 
 
 def findings_section(summary: GateSummary) -> str:

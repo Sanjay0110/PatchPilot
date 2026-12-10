@@ -5,7 +5,6 @@ stages. One small LLM call picks the scope; code decides everything after that.
 A scope may also have a rework rule (REWORK): when the gates fail, go back and fix.
 """
 
-import json
 import logging
 import os
 from dataclasses import dataclass
@@ -112,7 +111,7 @@ async def choose_scope(request: str, forced: Scope | None = None) -> Scope:
         if not request or len(request) > MAX_AGENT_INPUT_CHARS:
             raise ValueError("Request is empty or too long")
         decision = await llm.call_llm(
-            SCOPE_PROMPT, json.dumps({"request": request}), ScopeDecision
+            SCOPE_PROMPT, llm.render({"request": request}), ScopeDecision
         )
         scope, reason = decision.scope, decision.reason
 

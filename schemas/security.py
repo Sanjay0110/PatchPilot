@@ -1,5 +1,6 @@
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 from schemas.common import (
     AgentStatus,
     EarlierFindingStatus,
@@ -23,6 +24,7 @@ class SecurityAssessment(BaseModel):
     dependency_assessment: list[str] = Field(default_factory=list)
     secret_assessment: list[str] = Field(default_factory=list)
     configuration_assessment: list[str] = Field(default_factory=list)
-    tools_used: list[str] = Field(default_factory=list)
+    # Kept so earlier reports still load; not asked of the model, which runs no tools.
+    tools_used: SkipJsonSchema[list[str]] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     recommended_actions: list[str] = Field(default_factory=list)
