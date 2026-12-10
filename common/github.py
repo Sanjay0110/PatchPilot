@@ -102,6 +102,18 @@ ALLOWED_WRITES = (
 )
 
 
+# "Fixes #12", "closes: owner/repo#12", "Resolved #12" ...: GitHub closes the issue on merge.
+_CLOSING = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*((?:[\w.-]+/[\w.-]+)?#\d+)", re.IGNORECASE
+)
+
+
+def no_closing_keywords(text: str) -> str:
+    """Turn closing keywords into plain references ("Fixes #12" -> "Refs #12"), so nothing
+    PatchPilot writes (a commit message, a pull request) closes an issue by itself."""
+    return _CLOSING.sub(lambda m: f"Refs {m.group(1)}", text)
+
+
 class GitHubError(Exception):
     """A GitHub call failed or was refused. The message is safe to show to the user."""
 
@@ -133,8 +145,19 @@ def parse_repo(link: str) -> str:
 
 
 def _token() -> str | None:
-    """The GitHub token from the environment, or None when it is not set."""
-    return os.environ.get("GITHUB_TOKEN", "").strip() or None
+    """The GitHub token from the environment, or None when it is not set. A token with spaces
+    or control characters is refused: it cannot be valid, and an HTTP library may repeat an
+    illegal header value, token included, in its error message."""
+    token = os.environ.get("GITHUB_TOKEN", "").strip() or None
+    if token and any(c.isspace() or not c.isprintable() for c in token):
+        raise GitHubError("GITHUB_TOKEN contains spaces or control characters; paste the token again")
+    return token
+
+
+def _safe_error(err: BaseException) -> str:
+    """An error's text for the log and the run record, with the token blanked out."""
+    text, token = repr(err), _token()
+    return text.replace(token, "***") if token else text
 
 
 def _check_write_repo(repo: str) -> str:
@@ -146,8 +169,9 @@ def _check_write_repo(repo: str) -> str:
 
 
 def _check_ref(ref: str) -> str:
-    """A branch name or commit id: plain characters only, no '..'."""
-    if not _REF.fullmatch(ref) or ".." in ref or ref.endswith("/"):
+    """A branch name or commit id: plain characters only, no '..' and no '.' folder: the web
+    address would drop it, and GitHub would be asked about a different branch than the one checked."""
+    if not _REF.fullmatch(ref) or ".." in ref or ref.endswith("/") or "." in ref.split("/"):
         raise GitHubError("branch or commit name is not valid")
     return ref
 
@@ -306,19 +330,19 @@ async def _request(
             break
         except (httpx.ConnectError, httpx.ConnectTimeout) as err:
             # The connection never opened (often a failed DNS lookup), so retrying is safe.
-            _record(method, path, params, started, attempt, error=repr(err))
+            _record(method, path, params, started, attempt, error=_safe_error(err))
             if attempt < len(delays):
                 log.warning(
-                    "GitHub %s %s%s could not connect (%r); retrying in %ds",
-                    method, repo, path, err, delays[attempt],
+                    "GitHub %s %s%s could not connect (%s); retrying in %ds",
+                    method, repo, path, _safe_error(err), delays[attempt],
                 )
                 await asyncio.sleep(delays[attempt])
                 continue
-            log.warning("GitHub %s %s%s could not connect: %r", method, repo, path, err)
+            log.warning("GitHub %s %s%s could not connect: %s", method, repo, path, _safe_error(err))
             raise GitHubError(f"could not reach GitHub ({type(err).__name__})") from None
         except httpx.TransportError as err:
-            _record(method, path, params, started, attempt, error=repr(err))
-            log.warning("GitHub %s %s%s failed: %r", method, repo, path, err)
+            _record(method, path, params, started, attempt, error=_safe_error(err))
+            log.warning("GitHub %s %s%s failed: %s", method, repo, path, _safe_error(err))
             raise GitHubError(f"could not reach GitHub ({type(err).__name__})") from None
 
     status = response.status_code
@@ -329,7 +353,10 @@ async def _request(
     if status == 401:
         raise GitHubError("GitHub refused the token; check GITHUB_TOKEN")
     if status in (403, 429) and token is None:
-        raise GitHubError("GitHub denied the call; without a token only 60 calls an hour are allowed")
+        raise GitHubError(
+            "GitHub denied the call: without a token it allows only 60 calls an hour. Add a GITHUB_TOKEN "
+            "(a read-only token for public repositories is enough) to raise that to 5,000"
+        )
     if status in (403, 429):
         raise GitHubError("GitHub denied this action; check the token's permissions and rate limit")
     if status == 404 and token is None:
@@ -379,7 +406,7 @@ async def get_issue(repo: str, number: int) -> dict:
     """An open issue's number, title and body. A pull request number (GitHub serves pull
     requests from the same endpoint) or a closed issue is refused: a run works on an open issue."""
     _check_repo(repo)
-    if not isinstance(number, int) or number < 1:
+    if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         raise GitHubError("issue number is not valid")
     data = (await _request("GET", repo, f"/issues/{number}")).json()
     if data.get("pull_request"):

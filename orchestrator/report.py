@@ -95,10 +95,14 @@ class RunRecorder:
         the order things happened and a failed earlier try stays visible."""
         attempt = self.report.attempt
         for stage in self.report.stages:
-            same = stage.stage == name and stage.round == round_number
+            if stage.stage != name:
+                continue
+            same_round = stage.round == round_number and stage.attempt == attempt
+            # A planned stage that never started is taken by whichever round runs it: after a
+            # rework round, release runs in round 1, and its round 0 plan must not stay "not run".
             waiting = stage.status == "not_run" and stage.started_at is None
-            if same and (stage.attempt == attempt or waiting):
-                stage.attempt = attempt
+            if same_round or waiting:
+                stage.attempt, stage.round = attempt, round_number
                 return stage
         record = StageRecord(stage=name, round=round_number, attempt=attempt)
         waiting = next((i for i, s in enumerate(self.report.stages) if s.status == "not_run" and s.started_at is None), None)

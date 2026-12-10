@@ -34,6 +34,12 @@ def assess(run: RunReport) -> tuple[Outcome | None, list[str], GateSummary | Non
 
     pending: list[str] = []
     if summary is not None:
+        # A failed gate is always pending, also when no listed finding explains it (a review
+        # that decided BLOCKED), so such a run is never "ready". Blocking findings are listed below.
+        for check in summary.checks:
+            reasons = [r for r in check.details.split("; ") if "blocking finding" not in r]
+            if check.status == "failed" and reasons:
+                pending.append(f"[{check.name}] gate failed: {'; '.join(reasons)}")
         pending += [gates.describe(f) + " (blocking)" for f in summary.blocking]
         pending += [gates.describe(f) for f in summary.open]
         pending += [f"[{c.name}] {c.details}" for c in summary.checks if c.status == "warning"]
