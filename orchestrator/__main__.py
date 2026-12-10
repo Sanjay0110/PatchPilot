@@ -12,6 +12,13 @@ Options:
   --max-rework N   most rework rounds when review or security block (default 2; 0 turns it off)
   --resume ID      continue a saved run from where it stopped; a blocked run gets one more rework
                    round. The request, repository, scope, branch and issue come from the saved run.
+  --check          check the model settings, send one tiny request to each model, and check that
+                   the agents run with today's settings; then stop. Run it before the first run.
+  --quiet          no live lines while the run goes on (only the JSON summary at the end)
+  --verbose        also print the orchestrator's log lines
+
+While a run goes on, short lines on the screen (standard error) show each hand-off between the
+orchestrator and the agents. The JSON summary at the end goes to standard output.
 
 Every run writes a report to runs/<started>-<run id>/ (report.md to read, report.json in full),
 also when it fails. See orchestrator/report.py.
@@ -24,9 +31,10 @@ import asyncio
 import logging
 import sys
 
-from common import trace
+from common import llm, trace
+from orchestrator import live
 from orchestrator.scope import STAGES, Scope
-from orchestrator.workflows import resume_pipeline, run_pipeline
+from orchestrator.workflows import resume_pipeline, run_check, run_pipeline
 
 log = logging.getLogger("orchestrator")
 
@@ -54,9 +62,20 @@ if __name__ == "__main__":
         help="most rework rounds when review or security block (default: REWORK_MAX_ROUNDS, or 2; 0 turns it off)",
     )
     parser.add_argument("--resume", metavar="RUN_ID", help="continue a saved run from where it stopped")
+    parser.add_argument("--check", action="store_true", help="check the models and agents, then stop")
+    parser.add_argument("--quiet", action="store_true", help="no live lines while the run goes on")
+    parser.add_argument("--verbose", action="store_true", help="also print the orchestrator's log lines")
     args = parser.parse_args()
 
     trace.setup_logging()
+    if not args.verbose:  # the live lines say what happens; the log keeps warnings and errors
+        logging.getLogger().setLevel(logging.WARNING)
+    live.enable(not args.quiet)
+    llm.use_stage("scope")  # the scope choice uses MODEL_SCOPE, or MODEL
+    if args.check:
+        if args.request or args.repo or args.resume:
+            _refuse("--check takes no request, --repo or --resume")
+        sys.exit(asyncio.run(run_check()))
     if args.resume:
         if args.request or args.repo or args.scope or args.branch or args.issue:
             _refuse("--resume takes the request, repository, scope, branch and issue from the saved run; leave them out")
@@ -81,6 +100,8 @@ if __name__ == "__main__":
         log.exception("workflow failed")
         sys.exit(1)
 
+    live.say("Done", f"outcome: {result.outcome or result.status}   report: {result.report}"
+                     + (f"   error: {result.error}" if result.error else ""))
     print(result.model_dump_json(indent=2))
     # 0: ready. 2: finished, but blocked, without changes, or with items for a person.
     # 1: a stage failed, or the run could not start.

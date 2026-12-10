@@ -35,7 +35,7 @@ from pydantic import BaseModel
 from common import gates, trace
 from common.github import GitHubError, check_branch, parse_repo
 from common.config import plain_http_allowed
-from orchestrator import outcome, report, resume
+from orchestrator import live, outcome, preflight, report, resume
 from orchestrator.client import AgentError, ask_agent, fetch_card, open_http
 from orchestrator.report import RunRecorder
 from orchestrator.scope import (
@@ -60,7 +60,7 @@ from schemas.common import (
     StageInput,
 )
 from schemas.development_testing import DevelopmentResult
-from schemas.run_report import Outcome, StageStatus
+from schemas.run_report import Outcome, RunReport, StageStatus
 from schemas.integration_release import IntegrationReleaseReport
 from schemas.security import SecurityAssessment
 
@@ -157,6 +157,7 @@ def build_input(
     rework: ReworkRequest | None = None,
     earlier_findings: list[GateFinding] | None = None,
     expected_head: str | None = None,
+    brief: dict | None = None,
 ) -> StageInput:
     """What one stage receives. Only the report of the stage just before it is passed on.
     The release stage also receives the gates; in a rework round development receives the
@@ -173,7 +174,27 @@ def build_input(
         rework=rework,
         earlier_findings=earlier_findings,
         expected_head=expected_head,
+        brief=brief,
     )
+
+
+def task_brief(plan: dict | None) -> dict | None:
+    """What the change is meant to do, from the planning report: short enough for every later
+    stage. None when there is no plan (then the request, and the issue, say what is wanted)."""
+    try:
+        parsed = ImplementationPlan.model_validate(plan)
+    except Exception:
+        return None
+    files = list(dict.fromkeys([f.path for f in parsed.relevant_files]
+                               + [p for step in parsed.implementation_plan for p in step.files]))
+    brief = {
+        "goal": parsed.task_summary,
+        "requirements": [{"requirement": r.description, "acceptance_criteria": r.acceptance_criteria}
+                         for r in parsed.requirements],
+        "approach": parsed.selected_approach,
+        "files_to_change": files[:30],
+    }
+    return {k: v for k, v in brief.items() if v}
 
 
 def failed_reason(result) -> str:
@@ -190,10 +211,15 @@ async def run_stage(
 ) -> StageOutcome:
     """Run one stage: ask the agent once, then check what the agent itself reports."""
     text = stage_input.model_dump_json(exclude_none=True)
+    live.sent(name, describe_input(stage_input))
     try:
-        result, steps = await ask_agent(http, card, text, AGENTS[name].schema, run_id)
+        result, steps = await ask_agent(http, card, text, AGENTS[name].schema, run_id,
+                                        on_progress=lambda line: live.progress(name, line))
     except AgentError as err:
+        live.received(name, None, f"failed: {err}")
         return StageOutcome("failed", error=str(err), steps=err.steps)
+    live.received(name, result)
+    live.blank()
     # The call worked, but the agent may report that the work did not. Keep its report.
     if result.status == AgentStatus.FAILED:
         return StageOutcome("failed", result, failed_reason(result), steps)
@@ -201,6 +227,21 @@ async def run_stage(
         return StageOutcome("blocked", result, "agent reported BLOCKED", steps)
     log.info("stage %s completed", name)
     return StageOutcome("completed", result, steps=steps)
+
+
+def describe_input(stage_input: StageInput) -> str:
+    """One line for the live view: what this stage is asked to do."""
+    if stage_input.rework:
+        return (f"fix {len(stage_input.rework.findings)} findings "
+                f"(rework round {stage_input.rework.round} of {stage_input.rework.max_rounds})")
+    parts = [stage_input.request[:80]]
+    if stage_input.earlier_findings:
+        parts.append(f"and re-check {len(stage_input.earlier_findings)} earlier findings")
+    if stage_input.previous_stage:
+        parts.append(f"with the {live.name(stage_input.previous_stage)} report")
+    if stage_input.branch:
+        parts.append(f"on branch {stage_input.branch}")
+    return ", ".join(parts)
 
 
 # ---------- The pipeline ----------
@@ -222,9 +263,9 @@ async def run_pipeline(
     max_rework: int | None = None,
 ) -> WorkflowResult:
     """Run the pipeline and write the run report, also when the run fails or cannot start."""
-    rounds = _rounds(max_rework)
     recorder = RunRecorder(request, repo_link, branch, issue, allow_write)
-    return await _execute(recorder, lambda: _start(recorder, request, repo_link, forced, branch, issue, allow_write, rounds))
+    return await _execute(recorder, lambda: _start(recorder, request, repo_link, forced, branch, issue, allow_write,
+                                                   _rounds(max_rework)))
 
 
 async def resume_pipeline(run_id: str, allow_write: bool = False, max_rework: int | None = None) -> WorkflowResult:
@@ -250,17 +291,33 @@ async def resume_pipeline(run_id: str, allow_write: bool = False, max_rework: in
                 raise ValueError(f"run {run_id} wrote to {run.branch}, a branch it did not create; it cannot be resumed")
         check_urls(names)
         log.info("resuming run %s at %s", run_id, restarted_at)
+        saved = (folder / "report.json").read_text(encoding="utf-8")
         recorder = RunRecorder.resumed(run, restarted_at, allow_write)
         extra_round = state.round_number > run.rework_rounds  # a blocked run: the resume starts a new round
 
         async def body() -> None:
+            live.say("PatchPilot", f"resuming run {run_id} at {restarted_at}   repo {run.repo}")
+            preflight.check_settings()
+            await preflight.check_model_names()
+            live.blank()
             if extra_round:
                 recorder.rework_round(state.round_number)
                 trace.record("rework_round", round=state.round_number, of=state.rounds_allowed, resumed=True,
                              findings_to_fix=len(state.rework.findings) if state.rework else 0)
             await _loop(recorder, run.request, run.repo or "", run.branch, run.issue, names, REWORK.get(scope), state)
 
-        return await _execute(recorder, body)
+        try:
+            return await _execute(recorder, body)
+        except (ValueError, RuntimeError):
+            # Nothing ran in this attempt (a setting is missing, the agents are down): the run keeps
+            # the state it had, so the next resume restarts at the same point, rework round included.
+            # The attempt that could not start is still listed, with its error.
+            if not any(s.attempt == recorder.report.attempt and s.started_at for s in recorder.report.stages):
+                before = RunReport.model_validate_json(saved)
+                before.attempts, before.attempt = recorder.report.attempts, recorder.report.attempt
+                before.seconds = recorder.report.seconds
+                report.save(before)
+            raise
 
 
 async def _execute(recorder: RunRecorder, body) -> WorkflowResult:
@@ -316,7 +373,12 @@ async def _start(
     except GitHubError as err:
         raise ValueError(str(err)) from None
 
+    live.say("PatchPilot", f"run {recorder.run_id}   repo {repo}")
+    preflight.check_settings()                    # 0. is every stage's model set up and known?
+    await preflight.check_model_names()
     scope = await choose_scope(request, forced)   # 1. which stages does this need?
+    live.say("Scope", f"{scope.value} ({'set with --scope' if forced else 'chosen by the model'})")
+    live.blank()
     names = STAGES[scope]
     check_urls(names)
     if WRITE_STAGES & set(names):
@@ -349,7 +411,8 @@ async def _loop(
     # The agents needed from here on, including the one a rework round goes back to.
     first = min([state.position] + ([names.index(rule.back_to)] if rule and rule.back_to in names else []))
     async with open_http() as http:
-        cards = await discover(http, names[first:])  # 2. are those agents up?
+        cards = await discover(http, names[first:])  # 2. are those agents up, with today's settings?
+        preflight.check_agents(cards)
         trace.record("agents_checked", agents=names[first:])
         while state.position < len(names):        # 3. one stage after another, looping back on rework
             name = names[state.position]
@@ -360,6 +423,7 @@ async def _loop(
                 earlier_findings=[f for f in state.findings.get(name, []) if f.status == "open"]
                 if state.round_number and rule and name in rule.checks else None,
                 expected_head=state.last_head if name in WRITE_STAGES else None,
+                brief=task_brief(state.reports.get("analysis_planning")) if name != "analysis_planning" else None,
             )
             recorder.stage_started(
                 name,
@@ -402,3 +466,78 @@ async def _loop(
                     state.position = names.index(rule.back_to)
                     continue
             state.position += 1
+
+# ---------- --check ----------
+
+AGENT_START_WAIT_S = 30   # --check right after `docker compose up` gives the agents this long to come up
+AGENT_START_POLL_S = 2
+
+
+async def _cards_when_up(http: httpx.AsyncClient, names: list[str]) -> list[AgentCard | None]:
+    """Every agent's card. An agent that does not answer yet is asked again for a short while:
+    right after the containers start (./start), a server may not be listening yet."""
+    cards = list(await asyncio.gather(*(fetch_card(http, n, AGENTS[n].url) for n in names)))
+    waited = 0.0
+    while any(card is None for card in cards) and waited < AGENT_START_WAIT_S:
+        if waited == 0:
+            live.say("", "waiting for the agents to start ...")
+        await asyncio.sleep(AGENT_START_POLL_S)
+        waited += AGENT_START_POLL_S
+        missing = [i for i, card in enumerate(cards) if card is None]
+        found = await asyncio.gather(*(fetch_card(http, names[i], AGENTS[names[i]].url) for i in missing))
+        for i, card in zip(missing, found):
+            cards[i] = card
+    return cards
+
+async def run_check() -> int:
+    """--check: the start-of-run checks, one tiny request to each model, and whether the agents
+    are up with today's settings. Prints what it finds; returns the exit code (0: all good)."""
+    live.say("PatchPilot", "checking the model settings, the models and the agents")
+    try:
+        preflight.check_settings()
+    except RuntimeError as err:
+        lines = str(err).splitlines()
+        if lines and lines[0].startswith("Stopped before any work"):
+            lines = lines[1:]  # the title says "stopped": --check stops anyway
+        live.blank()
+        live.say("Problems", "")
+        for line in lines:
+            live.say("", line)
+        return 1
+    problems: list[str] = []
+    try:
+        await preflight.check_model_names()
+    except RuntimeError as err:
+        problems += [line.strip(" -") for line in str(err).splitlines()[1:-1]]
+    live.blank()
+    live.say("Models", "one small request to each model:")
+    problems += await preflight.test_models()
+
+    live.blank()
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as http:
+        cards = await _cards_when_up(http, list(AGENTS))
+    first = True
+    for name, card in zip(AGENTS, cards):
+        if card is None:
+            state = "not running: start the agents with docker compose up -d"
+            problems.append(f"the {live.name(name)} agent is not running")
+        elif preflight.setup_problem(card):
+            state = f"running, but not set up: {preflight.setup_problem(card)}"
+        else:
+            state = f"running with {preflight.running_model(card) or 'an unknown model'}"
+        live.say("Agents" if first else "", f"{live.name(name):<18} {state}")
+        first = False
+    up = {n: c for n, c in zip(AGENTS, cards) if c is not None}
+    try:
+        preflight.check_agents(up)
+    except RuntimeError as err:
+        problems += [line.strip(" -") for line in str(err).splitlines()[1:-1]]
+
+    live.blank()
+    if problems:
+        live.say("Problems", "")
+        for p in problems:
+            live.say("", p)
+        return 1
+    live.say("All good", "you can start a run")
+    return 0
