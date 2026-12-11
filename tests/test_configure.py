@@ -34,7 +34,7 @@ class Helpers(unittest.TestCase):
         ])
 
     def test_a_new_env_from_the_example_puts_each_value_on_its_own_example_line(self):
-        example = (Path(configure.ROOT) / ".env.example").read_text()
+        example = (Path(configure.ROOT) / ".env.example").read_text(encoding="utf-8")
         values = {"MODEL": "anthropic:claude-sonnet-5-5", "ANTHROPIC_API_KEY": "k", "MODEL_REVIEW": "ollama:q",
                   "OLLAMA_CONTEXT_TOKENS": "16384", "A2A_SERVICE_TOKEN": "t"}
         text = configure.update_env_text(example, values, [])
@@ -43,6 +43,7 @@ class Helpers(unittest.TestCase):
         self.assertIn("# The MODEL line (provider:model) chooses", text)  # explanations untouched
         self.assertIn("# MODEL_REVIEW=lmstudio:<model>", text)            # later examples untouched
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot restrict a file to its owner this way")
     def test_the_file_is_private(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, ".env")
@@ -74,7 +75,7 @@ class WholeRun(unittest.TestCase):
                  "http://localhost:11434/v1/models": ("ok", ["qwen3:8b"])}
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / ".env").write_text("GITHUB_TOKEN=keep-me\nMODEL_SECURITY=openai:old\n")
+            (root / ".env").write_text("GITHUB_TOKEN=keep-me\nMODEL_SECURITY=openai:old\n", encoding="utf-8")
             out = io.StringIO()
             with mock.patch.object(configure, "ROOT", root), \
                     mock.patch("builtins.input", lambda prompt="": next(answers)), \
@@ -82,8 +83,8 @@ class WholeRun(unittest.TestCase):
                     mock.patch.object(configure, "list_models", lambda url, headers: lists[url]), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(configure.main(), 0)
-            env = configure.read_env((root / ".env").read_text())
-            backup = (root / ".env.backup").read_text()
+            env = configure.read_env((root / ".env").read_text(encoding="utf-8"))
+            backup = (root / ".env.backup").read_text(encoding="utf-8")
 
         self.assertEqual(env["MODEL"], "anthropic:claude-sonnet-5-5")
         self.assertEqual(env["MODEL_REVIEW"], "ollama:qwen3:8b")

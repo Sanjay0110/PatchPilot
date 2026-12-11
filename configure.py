@@ -7,8 +7,9 @@ It needs nothing but Python 3.9 or newer: no packages, no Docker yet. It
      "list models" request (for Ollama: that it is running and the model is pulled);
   2. asks which model each stage uses (one for all, or one per stage);
   3. asks for a GitHub token (optional) and creates the agents' shared secret itself;
-  4. shows the result with keys hidden, then writes .env, readable only by you. An existing
-     .env is first copied to .env.backup. Settings it does not ask about are kept.
+  4. shows the result with keys hidden, then writes .env (on macOS and Linux readable only by
+     you). An existing .env is first copied to .env.backup. Settings it does not ask about are
+     kept. On Linux it also records your user id, so run reports in runs/ belong to you.
 
 Editing .env by hand keeps working; see .env.example and the README.
 """
@@ -97,9 +98,10 @@ def read_env(text: str) -> dict[str, str]:
 
 
 def write_private(path: Path, text: str) -> None:
-    """Write a file only its owner can read: it holds keys."""
+    """Write a file only its owner can read: it holds keys. Windows cannot restrict a file
+    this way; there the file is written normally (it is kept out of git all the same)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
 
@@ -223,7 +225,7 @@ def set_up_provider(values: dict[str, str], trusted: set[str]) -> str:
 def main() -> int:
     print(__doc__.split("\n\n")[0] + "\n")
     env_path, example = ROOT / ".env", ROOT / ".env.example"
-    existing = env_path.read_text() if env_path.exists() else ""
+    existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
     current = read_env(existing)
     values: dict[str, str] = {}
     trusted: set[str] = {h.strip() for h in current.get("TRUSTED_HTTP_HOSTS", "").split(",") if h.strip()}
@@ -254,6 +256,8 @@ def main() -> int:
         values["A2A_SERVICE_TOKEN"] = secrets.token_urlsafe(32)
     if trusted:
         values["TRUSTED_HTTP_HOSTS"] = ",".join(sorted(trusted))
+    if sys.platform.startswith("linux"):  # Docker on Linux: reports in runs/ are written as you
+        values["PATCHPILOT_UID"], values["PATCHPILOT_GID"] = str(os.getuid()), str(os.getgid())
 
     disable = [f"MODEL_{s.upper()}" for s in STAGES if f"MODEL_{s.upper()}" not in values]
     secret_names = {"GITHUB_TOKEN", "A2A_SERVICE_TOKEN"} | {i["key_setting"] for i in PROVIDERS.values() if i["key_setting"]}
@@ -268,9 +272,11 @@ def main() -> int:
     if existing:
         write_private(ROOT / ".env.backup", existing)
         print("Your old .env is saved as .env.backup.")
-    base = existing or (example.read_text() if example.exists() else "")
+    base = existing or (example.read_text(encoding="utf-8") if example.exists() else "")
     write_private(env_path, update_env_text(base, values, disable))
-    print("\n.env is written (readable only by you). Next:")
+    (ROOT / "runs").mkdir(exist_ok=True)  # created by you, not by Docker, so reports can be written
+    where = "keep it private" if os.name == "nt" else "readable only by you"
+    print(f"\n.env is written ({where}; it is never committed). Next:")
     print("  docker compose up -d --build")
     print("  docker compose run --rm orchestrator --check")
     print('  docker compose run --rm orchestrator --repo https://github.com/OWNER/REPO --scope review_and_security "Review this repository"')

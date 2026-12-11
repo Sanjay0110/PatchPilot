@@ -25,6 +25,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 from common.llm import JSON_RULE
+from tests.fakes import base_env
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENT_MODULES = {
@@ -139,7 +140,7 @@ class HappyFlow(unittest.TestCase):
         cls.servers = [serve(cls.model.app, model_port), serve(GITHUB, github_port)]
         cls.runs = tempfile.TemporaryDirectory()
         cls.env = {
-            "PATH": os.environ.get("PATH", ""),
+            **base_env(),
             "A2A_SERVICE_TOKEN": "e2e-" + "t" * 40,
             "MODEL": "openai_compatible:local-model",
             "LLM_BASE_URL": f"http://127.0.0.1:{model_port}/v1",
@@ -152,7 +153,7 @@ class HappyFlow(unittest.TestCase):
         }
         cls.agents = [
             subprocess.Popen([sys.executable, "-m", module], cwd=ROOT, env=cls.env,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8")
             for module in AGENT_MODULES.values()
         ]
         deadline = time.monotonic() + 30
@@ -177,7 +178,7 @@ class HappyFlow(unittest.TestCase):
 
     def orchestrator(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-m", "orchestrator", *args], cwd=ROOT, env=env or self.env,
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
 
     def test_1_check_says_all_good(self):
         done = self.orchestrator("--check")
@@ -211,7 +212,7 @@ class HappyFlow(unittest.TestCase):
         calls = self.model.calls[before:]
         self.assertIn(("anthropic", "claude-test"), calls)
         self.assertTrue(all(model == "local-model" for fmt, model in calls if fmt == "openai"))
-        report = Path(result["report"], "report.json").read_text()
+        report = Path(result["report"], "report.json").read_text(encoding="utf-8")
         self.assertIn('"provider": "anthropic"', report)
         self.assertNotIn("sk-ant-test", report)
 

@@ -28,6 +28,7 @@ Exit codes: 0 ready; 2 blocked, no changes, or needs attention (see `pending`); 
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 
@@ -102,7 +103,8 @@ if __name__ == "__main__":
 
     live.say("Done", f"outcome: {result.outcome or result.status}   report: {result.report}"
                      + (f"   error: {result.error}" if result.error else ""))
-    print(result.model_dump_json(indent=2))
+    # ASCII-only JSON: any character in a finding prints on every system and terminal.
+    print(json.dumps(result.model_dump(mode="json"), indent=2))
     # 0: ready. 2: finished, but blocked, without changes, or with items for a person.
     # 1: a stage failed, or the run could not start.
     if result.status != "completed":

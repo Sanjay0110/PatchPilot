@@ -5,7 +5,7 @@ OpenAI, Hugging Face's router, Ollama and most local model servers (LM Studio, v
 llama.cpp, MLX) use this format, so one class covers them. Each such provider has its own
 small file that builds an OpenAIStyleProvider from its own settings; the request, the answer
 and the error handling live here, once. A bug here would touch all of them, which is why
-tests/test_openai_style.py runs the same checks against every one.
+tests/test_providers.py (SharedOpenAIStyleChecks) runs the same checks against every one.
 
 The JSON schema for the answer goes into the prompt (see common/llm.py), because that works
 with every server. <PREFIX>_JSON_MODE=json_object additionally asks the server to force

@@ -21,6 +21,7 @@ from orchestrator.scope import REWORK, STAGES, Scope
 from schemas.common import GateFinding, GateSummary
 from schemas.run_report import RunReport, StageRecord
 from tests import test_workflows as tw
+from tests.fakes import base_env
 
 ROOT = Path(__file__).resolve().parent.parent
 NOW = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
@@ -82,19 +83,19 @@ class Report(unittest.TestCase):
         folder = report.save(run)
         self.assertEqual(folder.parent, self.root)
         self.assertEqual(folder.name, f"{run.started_at:%Y%m%d-%H%M%S}-{run.run_id}")
-        self.assertEqual(RunReport.model_validate_json((folder / "report.json").read_text()), run)
+        self.assertEqual(RunReport.model_validate_json((folder / "report.json").read_text(encoding="utf-8")), run)
         loaded, where = resume.load(run.run_id)
         self.assertEqual((loaded, where), (run, folder))
         self.assertEqual((run.status, run.failed_stage, run.error), ("failed", "security", "agent timed out"))
 
     def test_a_report_that_cannot_be_written_does_not_fail_the_run(self):
         blocker = self.root / "a-file"
-        blocker.write_text("")
+        blocker.write_text("", encoding="utf-8")
         self.assertIsNone(report.save(self.recorded(), root=blocker))
 
     def test_markdown_basics(self):
         run = self.recorded()
-        text = (report.save(run) / "report.md").read_text()
+        text = (report.save(run) / "report.md").read_text(encoding="utf-8")
         self.assertTrue(text.startswith(f"# PatchPilot run {run.run_id}\n"))
         for expected in ("| Status | failed |", "| Repository | demo/app |", "| Issue | #12 |",
                          "| Writing allowed | no |", "| Stopped | security: agent timed out |",
@@ -139,7 +140,7 @@ class LoadAndLock(unittest.TestCase):
 
     def test_an_unreadable_report_is_refused(self):
         (self.root / f"20261201-100000-{RUN_ID}").mkdir()
-        (self.root / f"20261201-100000-{RUN_ID}" / "report.json").write_text("{not json")
+        (self.root / f"20261201-100000-{RUN_ID}" / "report.json").write_text("{not json", encoding="utf-8")
         with self.assertRaises(ValueError) as caught:
             resume.load(RUN_ID)
         self.assertIn("could not be read", str(caught.exception))
@@ -324,7 +325,7 @@ class ResumePipeline(tw.PipelineTest):
         self.assertEqual([(s.stage, s.status, s.attempt) for s in saved.stages],
                          [("code_review", "completed", 1), ("security", "failed", 1), ("security", "completed", 2)])
         self.assertIsNone(saved.failed_stage)
-        self.assertIn("## Attempts", (self.folder() / "report.md").read_text())
+        self.assertIn("## Attempts", (self.folder() / "report.md").read_text(encoding="utf-8"))
         self.assertFalse((self.folder() / "resume.lock").exists())
 
     def test_a_run_blocked_by_the_gates_gets_one_more_rework_round(self):
@@ -387,8 +388,8 @@ class ResumePipeline(tw.PipelineTest):
         self.agents(analysis_planning=[tw.plan()], development_testing=[AgentError("agent timed out")])
         failed = self.start(Scope.PLAN_DEVELOP, allow_write=True)
         path = self.folder() / "report.json"
-        saved = RunReport.model_validate_json(path.read_text())
-        path.write_text(saved.model_copy(update={"branch": "main"}).model_dump_json())
+        saved = RunReport.model_validate_json(path.read_text(encoding="utf-8"))
+        path.write_text(saved.model_copy(update={"branch": "main"}).model_dump_json(), encoding="utf-8")
         self.agents()
         with self.assertRaises(ValueError) as caught:
             self.resume_run(failed.run_id, allow_write=True)
@@ -397,7 +398,7 @@ class ResumePipeline(tw.PipelineTest):
     def test_a_second_resume_of_the_same_run_is_refused(self):
         self.agents(code_review=[AgentError("agent timed out")])
         failed = self.start(Scope.CODE_REVIEW)
-        (self.folder() / "resume.lock").write_text("held")
+        (self.folder() / "resume.lock").write_text("held", encoding="utf-8")
         fake = self.agents(code_review=[tw.review()])
         with self.assertRaises(ValueError) as caught:
             self.resume_run(failed.run_id)
@@ -438,11 +439,11 @@ class ResumePipeline(tw.PipelineTest):
 class CommandLine(unittest.TestCase):
     def test_a_refused_resume_exits_with_one(self):
         with tempfile.TemporaryDirectory() as runs:
-            env = {"PATH": os.environ.get("PATH", ""), "PATCHPILOT_RUNS_DIR": runs}
+            env = {**base_env(), "PATCHPILOT_RUNS_DIR": runs}
             for args in (["--resume", "deadbeef"], ["--resume", "deadbeef", "a request"]):
                 with self.subTest(args=args):
                     done = subprocess.run([sys.executable, "-m", "orchestrator", *args], cwd=ROOT, env=env,
-                                          capture_output=True, text=True, timeout=60)
+                                          capture_output=True, text=True, encoding="utf-8", timeout=60)
                     self.assertEqual(done.returncode, 1, done.stderr)
                     self.assertEqual(done.stdout, "")
 

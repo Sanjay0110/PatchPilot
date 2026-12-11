@@ -69,6 +69,8 @@ cd PatchPilot
 
 **The short way:** `./start` (on Windows: `.\start.ps1`) does steps 3 and 4 for you: it asks the
 setup questions the first time, starts the agents, and runs the check. Run it again any time.
+If Windows says running scripts is disabled, use `powershell -ExecutionPolicy Bypass -File .\start.ps1`.
+In Git Bash or WSL on Windows, `./start` works too.
 
 ### 3. Answer a few questions
 
@@ -76,10 +78,11 @@ setup questions the first time, starts the agents, and runs the check. Run it ag
 python3 configure.py
 ```
 
-(On Windows, use `python` instead of `python3`.) It asks which provider and model you want,
-checks your key with the provider's free model list, creates the agents' shared secret, and
-writes `.env`, readable only by you. You can set up more than one provider and give each stage
-its own model.
+(On Windows, use `python`, or `py` if that is what you have.) It asks which provider and model
+you want, checks your key with the provider's free model list, creates the agents' shared secret,
+and writes `.env`. On macOS and Linux only you can read it; Windows cannot restrict a file this
+way, so keep it private yourself (it is never committed). You can set up more than one provider
+and give each stage its own model.
 
 **By hand instead:** copy `.env.example` to `.env` and set three lines, for example:
 
@@ -92,6 +95,10 @@ A2A_SERVICE_TOKEN=paste-a-random-secret     # make one with the command below
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
+
+**On Linux, by hand:** also add `PATCHPILOT_UID` and `PATCHPILOT_GID` to `.env` (the output of
+`id -u` and `id -g`) and create the reports folder with `mkdir -p runs`. Docker then writes run
+reports as you. `configure.py` and `./start` do both for you; macOS and Windows need neither.
 
 ### 4. Start the agents and check the setup
 
@@ -500,6 +507,10 @@ LLM_TIMEOUT_S=300                           # local models are slower
 
 - **Model on the same machine as Docker:** use `http://host.docker.internal:PORT/v1`. Inside a
   container, `localhost` is the container itself.
+- **On Linux, the model server must listen on all addresses,** not only `127.0.0.1`, or the
+  containers cannot reach it: `OLLAMA_HOST=0.0.0.0 ollama serve`, `--host 0.0.0.0` for MLX,
+  vLLM and llama.cpp, "Serve on Local Network" in LM Studio. Keep it behind your firewall.
+  Docker Desktop on macOS and Windows does not need this.
 - **`LLM_CONTEXT_TOKENS`** makes PatchPilot check every prompt before sending it. Without it, an
   oversized prompt can hang until the timeout. Large changes are then reviewed in parts, and
   nothing is ever cut.
@@ -527,7 +538,7 @@ LMSTUDIO_BASE_URL=http://host.docker.internal:1234/v1
 - **The value is split at the first colon,** so model names with colons work: `lmstudio:qwen3:4b`.
 - **Without any `MODEL` line,** `LLM_MODEL` is used for every stage, exactly as before.
 - **Each agent checks its own stage's settings when it starts.** If something is missing it
-  stops at once and its log says what: `docker compose logs code-review`. Settings of a provider
+  keeps running but takes no work, and `--check` and its log say what: `docker compose logs code-review`. Settings of a provider
   that no stage uses are never checked, so they cannot get in the way.
 
 ### All settings
@@ -672,7 +683,8 @@ The live lines go to standard error and the JSON summary to standard output, so
 | `LLM_BASE_URL must be https, except for a model on this machine or in TRUSTED_HTTP_HOSTS` (or `<NAME>_BASE_URL ...`) | Add the model's host to `TRUSTED_HTTP_HOSTS`, then rebuild. |
 | `PatchPilot is not set up yet` | Run `python3 configure.py` (or `./start`), or fill in `.env` by hand. Then `docker compose up -d`. |
 | `the ... agent is not set up: ...` (in `--check`, a run, or the agent's log) | That agent's settings are incomplete; the message lists every problem. Fix `.env`, then `docker compose up -d`. |
-| `cannot reach ollama at ...: is it running` | Start Ollama (or the model server named), or correct its address in `.env`. |
+| `cannot reach ollama at ...: is it running` | Start Ollama (or the model server named), or correct its address in `.env`. On Linux, the server must listen on `0.0.0.0` (see [Using a local model](#using-a-local-model)). |
+| `Permission denied: 'runs/...'` (Linux) | Docker cannot write reports into `runs/`. Add `PATCHPILOT_UID` and `PATCHPILOT_GID` to `.env` (the output of `id -u` and `id -g`). If Docker created `runs/` itself, fix it with `sudo chown -R "$(id -u):$(id -g)" runs`. |
 | `env file .../.env not found` | Your Docker Compose is older than 2.24. Update Docker, or create `.env` first with `python3 configure.py`. |
 | `Stopped before any work: ... use a model that is not set up` | A stage's provider is missing its key or address; each line names the stage and the setting. Fill it in, or point that stage at a provider that is ready. Then `docker compose up -d`. |
 | `... has no model named '...'; did you mean ...?` | The model name is misspelled or retired. Use one of the names offered. |

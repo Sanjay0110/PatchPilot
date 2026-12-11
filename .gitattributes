@@ -1,0 +1,4 @@
+# Shell scripts keep Unix line endings on every system, or bash cannot run them
+# (a Windows checkout would otherwise turn them into CRLF).
+start text eol=lf
+*.sh text eol=lf

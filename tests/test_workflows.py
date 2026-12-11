@@ -146,7 +146,7 @@ class PipelineTest(unittest.TestCase):
         return asyncio.run(workflows.run_pipeline(request, repo, forced=scope, **kwargs))
 
     def reports(self) -> list[RunReport]:
-        return [RunReport.model_validate_json(p.read_text()) for p in sorted(self.runs.glob("*/report.json"))]
+        return [RunReport.model_validate_json(p.read_text(encoding="utf-8")) for p in sorted(self.runs.glob("*/report.json"))]
 
     def saved(self) -> RunReport:
         reports = self.reports()

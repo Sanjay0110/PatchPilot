@@ -92,3 +92,13 @@ def parse_rendered(text: str) -> dict:
             out[key] = json.loads(value)
         i += 1
     return out
+
+
+# Windows needs SYSTEMROOT (and friends) for Python's networking to start at all.
+SYSTEM_VARS = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "LANG")
+
+
+def base_env() -> dict[str, str]:
+    """What a child process needs on any OS, without the caller's own settings; output in UTF-8."""
+    env = {name: os.environ[name] for name in SYSTEM_VARS if name in os.environ}
+    return {**env, "PATH": os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"}

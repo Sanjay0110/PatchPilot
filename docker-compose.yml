@@ -80,6 +80,9 @@ services:
   orchestrator:
     <<: *service
     profiles: ["run"]             # not started by `up`; started per request with `run`
+    # On Linux, runs/ belongs to you: the container writes reports as your user (set in .env
+    # by configure.py). macOS and Windows do not need it; the default user is used there.
+    user: "${PATCHPILOT_UID:-10001}:${PATCHPILOT_GID:-10001}"
     entrypoint: ["python", "-m", "orchestrator"]
     volumes:
       - ./runs:/app/runs          # run reports land in the project's runs/ folder

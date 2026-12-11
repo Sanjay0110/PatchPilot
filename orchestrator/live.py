@@ -46,7 +46,18 @@ def safe(text: str, limit: int = MAX_TEXT) -> str:
 
 def say(left: str, text: str = "") -> None:
     if _enabled:
-        print(f"{safe(left, 60):<{WIDTH}} {safe(text)}".rstrip(), file=sys.stderr, flush=True)
+        line = f"{safe(left, 60):<{WIDTH}} {safe(text)}".rstrip()
+        print(plain(line, sys.stderr.encoding), file=sys.stderr, flush=True)
+
+
+def plain(line: str, encoding: str | None) -> str:
+    """The line as it is, or with -> and ... when the terminal cannot show → and … (an older
+    Windows code page, or output captured to a file there)."""
+    try:
+        line.encode(encoding or "utf-8")
+        return line
+    except (UnicodeEncodeError, LookupError):
+        return line.replace("→", "->").replace("…", "...")
 
 
 def blank() -> None:
